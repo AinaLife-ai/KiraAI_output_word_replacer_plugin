@@ -202,7 +202,7 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py
 - **替换范围收紧**：只改 `<text>` 与裸文本，标签名/属性/功能标签值/`<reasoning>`/代码围栏一律不动。
 - **结构保护**：部分命中整块删除（`<msg>` 数与链数同步），替换后空块自动清理，输出必过 `ET` 自检，失败回滚原文。
 - **提速器协同**：包装 `emit` + 同步 `_accel_early_sent_segments`，抢发段不会被重复投递。
-- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 73 项断言的自检套件。
+- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 75 项断言的自检套件。
 
 ### 1.0.0
 

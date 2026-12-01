@@ -283,6 +283,16 @@ def main():
     out = run(p5, "<msg><text>&</text></msg>")
     check("替换值再次转义后仍是单层实体", out == "<msg><text>&amp;amp;</text></msg>", out)
 
+    print("[12.5] 退化输入性能")
+    import time as _time
+    p = mk({"replacements": ["星月/星师傅"], "filter_enabled": True})
+    pathological = "<" * 50000
+    t0 = _time.perf_counter()
+    out = run(p, pathological)
+    dt = _time.perf_counter() - t0
+    check("5 万个裸 < 不被正则拖死（<1s）", dt < 1.0, f"{dt:.3f}s")
+    check("退化输入原样返回", out == pathological)
+
     print("[13] 幂等性")
     p = mk({"replacements": ["星月/星师傅"]})
     once = run(p, "<msg><text>星月</text></msg>")

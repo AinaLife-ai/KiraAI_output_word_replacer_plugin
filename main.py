@@ -55,8 +55,31 @@ DEFAULT_FILTER_PATTERNS = [
     "[send feedback](https://aistudio.google.com/docs/troubleshooting).",
 ]
 
-# 标签切分（属性里的 > 不常见，按最朴素的尖括号配对即可；替换只在标签外进行）
-_TAG_RE = re.compile(r"<[^>]*>")
+# 标签切分用线性扫描（str.find），不要用 `<[^>]*>` 正则：
+# 模型退化时可能吐出几万个没有闭合的 `<`，正则在每个位置都扫到结尾，
+# 复杂度 O(n²)（实测 50KB 要 1.4 秒，足以卡住事件循环）。
+def _iter_tag_spans(text: str):
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find("<", pos)
+        if start < 0:
+            return
+        end = text.find(">", start + 1)
+        if end < 0:
+            return
+        yield start, end + 1
+        pos = end + 1
+
+
+def _strip_tags(text: str) -> str:
+    out = []
+    pos = 0
+    for start, end in _iter_tag_spans(text):
+        out.append(text[pos:start])
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 # <msg> 扫描：开口（含自闭合）与任意定界符
 _MSG_OPEN_RE = re.compile(r"<msg(?:\s[^>]*?)?(/?)>")
@@ -214,7 +237,7 @@ class OutputRewriterPlugin(BasePlugin):
         严格模式只做到这里 —— 大小写、标点、引号、链接都属于内容，
         不做任何"宽容"处理，避免误伤正常回复。
         """
-        text = _TAG_RE.sub("", block or "")
+        text = _strip_tags(block or "")
         text = html.unescape(text)
         return re.sub(r"\s+", " ", text).strip()
 
@@ -292,16 +315,16 @@ class OutputRewriterPlugin(BasePlugin):
         out: list[str] = []
         stack: list[str] = []
         pos = 0
-        for match in _TAG_RE.finditer(xml_text):
-            chunk = xml_text[pos:match.start()]
+        for start, end in _iter_tag_spans(xml_text):
+            chunk = xml_text[pos:start]
             if chunk and (not stack or stack[-1] == "text"):
                 out.append(self._rewrite_plain(chunk))
             else:
                 out.append(chunk)
 
-            token = match.group(0)
+            token = xml_text[start:end]
             out.append(token)
-            pos = match.end()
+            pos = end
 
             if token.startswith("</"):
                 name = token[2:].strip(">").strip().split()[0] if token[2:].strip(">").strip() else ""
