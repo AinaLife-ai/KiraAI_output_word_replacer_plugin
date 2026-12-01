@@ -157,9 +157,10 @@ re:The prompt could not be submitted\..*
   撞根级标签会改用备选标签（默认 `<owr_retry/>`），两级都撞时默认仍按你的配置输出。
 - **异常隔离**：主流程、acc 协同、台账同步各自 try/except，任何一步异常都退回原实现/原文。
 - **超大输出跳过**：单轮输出超过 256KB 时直接放弃改写（只记长度），不让事件循环被长文本占住。
-- **热重载去重**：KiraAI 3.4.0 的 reload 不会清 `registry._plugin_components[].hooks`，
-  插件在导入时只清理"本模块上次留下的"钩子登记，保证反复热更后每个钩子仍只执行一次
-  （实测 首次加载 / 改配置 / 磁盘重载 都是 1 个 request + 1 个 response）。
+- **热重载去重**：KiraAI 3.4.0 的 `load_plugin_from_dir` 会先重置组件表、再 `init_plugin`；
+  此时 `terminate` 看到的是新表，旧 `EventHandler` 来不及从 `event_handler_reg` 摘除
+  （直接重复调用该 API 时事件表每次 +1）。插件在导入时清掉"本模块上次留下的"条目，
+  实测 `load_plugin_from_dir` 连续调用与 WebUI 的 `reload()` 都稳定为 1 request + 1 response。
 - **旧 acc 包装失效**：`terminate` 会把包装层标记为直通；即使它还被夹在别的插件
   （如 xml 修复器）的闭包里，也不会继续套用旧规则。
 
@@ -196,7 +197,7 @@ re:The prompt could not be submitted\..*
 ```bash
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py    # 功能与结构（89 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_lifecycle.py   # 生命周期/acc/幂等（20 条）
-PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 热重载残留模拟（3 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 真实重载路径（6 条）
 ```
 
 覆盖：规则解析、单遍语义、文本节点隔离、三条模板 × 变形、整条/部分/全量、三种占位、
@@ -220,7 +221,7 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 热重载残留
 - **替换范围收紧**：只改 `<text>` 与裸文本，标签名/属性/功能标签值/`<reasoning>`/代码围栏一律不动。
 - **结构保护**：部分命中整块删除（`<msg>` 数与链数同步），替换后空块自动清理，输出必过 `ET` 自检，失败回滚原文。
 - **提速器协同**：包装 `emit` + 同步 `_accel_early_sent_segments`，抢发段不会被重复投递。
-- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 112 项断言的三套自检。
+- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 115 项断言的三套自检。
 - **占位降级链可配置**：`备选标签名` 不再硬编码，两级都撞根级标签时默认不自动退回 `<msg/>`（新开关，默认关）。
 - **裸文本过滤**：模型忘写 `<msg>` 时整段裸文本也能命中（正常裸文本不受影响）。
 - **性能/热重载**（同一 PR 的加固）：标签扫描改线性（200KB 退化输入 23s → 1ms）；过滤路径每块只归一化一次；
