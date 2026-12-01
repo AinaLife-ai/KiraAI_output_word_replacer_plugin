@@ -66,7 +66,7 @@ _MSG_ANY_RE = re.compile(r"<msg(?:\s[^>]*?)?(/?)>|</msg\s*>")
 _RULE_ARROWS = ("=>", "→")
 
 # 标签名合法性
-_TAG_NAME_RE = re.compile(r"[A-Za-z_][\w-]*")
+_TAG_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 def _unescape_rule(text: str) -> str:
@@ -82,6 +82,12 @@ def _unescape_rule(text: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+MAX_RULES = 500
+MAX_FILTERS = 200
+MAX_REGEX_LEN = 500
+MAX_REGEX_TEXT = 8000
 
 
 def _split_rule(line: str) -> tuple[str | None, str | None]:
@@ -148,6 +154,9 @@ class OutputRewriterPlugin(BasePlugin):
                 logger.warning("[输出改写器] replacements 必须是列表，已忽略当前值")
             return mapping
         for item in raw:
+            if len(mapping) >= MAX_RULES:
+                logger.warning("[输出改写器] 替换规则超过 %d 条，其余已忽略", MAX_RULES)
+                break
             if not isinstance(item, str):
                 logger.warning("[输出改写器] 跳过非字符串规则: %r", item)
                 continue
@@ -175,14 +184,21 @@ class OutputRewriterPlugin(BasePlugin):
                 logger.warning("[输出改写器] filter_patterns 必须是列表，已忽略当前值")
             return patterns, regexes
         for item in raw:
+            if len(patterns) + len(regexes) >= MAX_FILTERS:
+                logger.warning("[输出改写器] 过滤模板超过 %d 条，其余已忽略", MAX_FILTERS)
+                break
             if not isinstance(item, str):
                 continue
             line = item.strip()
             if not line or line.startswith("#"):
                 continue
             if line.startswith("re:"):
+                pattern = line[3:].strip()
+                if len(pattern) > MAX_REGEX_LEN:
+                    logger.warning("[输出改写器] 正则模板过长（>%d），已跳过", MAX_REGEX_LEN)
+                    continue
                 try:
-                    regexes.append(re.compile(line[3:].strip()))
+                    regexes.append(re.compile(pattern))
                 except re.error as exc:
                     logger.warning("[输出改写器] 正则模板无效，已跳过: %r (%s)", line, exc)
                 continue
@@ -224,6 +240,8 @@ class OutputRewriterPlugin(BasePlugin):
         probe = self._normalize(text)
         if probe in self._patterns:
             return True
+        if len(probe) > MAX_REGEX_TEXT:
+            return False
         for regex in self._regexes:
             try:
                 if regex.fullmatch(probe):

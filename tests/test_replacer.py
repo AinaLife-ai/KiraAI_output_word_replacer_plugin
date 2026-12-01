@@ -184,6 +184,11 @@ def main():
     zh = owr.DEFAULT_FILTER_PATTERNS[1]
     check("替换规则不会破坏过滤判定", run(p, f"<msg><text>{zh}</text></msg>") == "<retry/>")
 
+    p = mk({"filter_enabled": True, "filter_patterns": ["re:" + "a" * 600]})
+    check("超长正则不加载", len(p._regexes) == 0 and len(p._patterns) == 0)
+    p = mk({"filter_enabled": True, "filter_patterns": ["x"] * 250})
+    check("模板数量有上限", len(p._patterns) <= 200)
+
     print("[6] 占位符")
     p = mk({"filter_enabled": True})
     check("默认占位 = <retry/>", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
@@ -201,6 +206,8 @@ def main():
     check("两级都撞 → <msg/>", run(p, f"<msg><text>{en}</text></msg>") == "<msg/>")
     p = mk({"filter_enabled": True, "filter_placeholder_tag": "bad name!"})
     check("非法名字 → retry", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "星"})
+    check("非 ASCII 名字 → retry", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
 
     print("[7] 结构 / id 对齐")
     p = mk({"filter_enabled": True})
