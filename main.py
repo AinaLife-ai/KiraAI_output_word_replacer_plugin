@@ -125,7 +125,7 @@ def _split_rule(line: str) -> tuple[str | None, str | None]:
     for arrow in _RULE_ARROWS:
         if arrow in line:
             old, new = line.split(arrow, 1)
-            return _unescape_rule(old.strip()), _unescape_rule(new.strip())
+            return _unescape_rule(old), _unescape_rule(new)
 
     # 斜杠：只认第一个**未转义**的 /
     i = 0
@@ -135,7 +135,7 @@ def _split_rule(line: str) -> tuple[str | None, str | None]:
             i += 2
             continue
         if ch == "/":
-            return _unescape_rule(line[:i].strip()), _unescape_rule(line[i + 1:].strip())
+            return _unescape_rule(line[:i]), _unescape_rule(line[i + 1:])
         i += 1
     return None, None
 
@@ -238,8 +238,9 @@ class OutputRewriterPlugin(BasePlugin):
             if not isinstance(item, str):
                 logger.warning("[输出改写器] 跳过非字符串规则: %r", item)
                 continue
-            line = item.strip()
-            if not line or line.startswith("#"):
+            # ★ 空格是规则内容的一部分：只去掉换行符，不做 strip
+            line = item.strip("\r\n")
+            if not line.strip() or line.lstrip().startswith("#"):
                 continue
             old, new = _split_rule(line)
             if old is None:
