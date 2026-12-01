@@ -260,7 +260,6 @@ class OutputRewriterPlugin(BasePlugin):
                 mapping[old].append(value)
         if any(len(values) > 1 for values in mapping.values()):
             logger.info("[输出改写器] 同一原词配置了多个替换：默认每次出现独立随机")
-
         return mapping
 
     def _parse_filters(self, raw: Any) -> tuple[set[str], list[re.Pattern]]:
