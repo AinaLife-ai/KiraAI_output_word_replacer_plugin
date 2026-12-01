@@ -323,6 +323,11 @@ def main():
     check("空块删除后解析为 0 条", len(chains_of(out)) == 0)
     p = mk({"replacements": ["不会命中/x"]})
     check("模型自己的 <msg/> 不被误删", run(p, "<msg/>") == "<msg/>")
+    p = mk({"replacements": ["星月/"]})
+    out = run(p, "<msg><text>星月</text><at>1</at></msg>")
+    check("带其它元素的块不删", "<at>1</at>" in out, out)
+    p = mk({"replacements": ["星月/"]})
+    check("删空且只有 text 的块被删", run(p, "<msg><text>星月</text></msg>") == "")
     p = mk({"replacements": ["星月/星师傅"]})
     check("有替换时 <msg/> 也保留",
           run(p, "<msg/><msg><text>星月</text></msg>") == "<msg/><msg><text>星师傅</text></msg>",

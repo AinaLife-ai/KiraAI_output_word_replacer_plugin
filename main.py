@@ -192,6 +192,7 @@ class OutputRewriterPlugin(BasePlugin):
         # 同一个原词可以配多个替换词：每次回复随机选一个
         # 只有存在「删除型规则」时，替换才可能把某个 <msg> 掏空
         self._has_deletions = any("" in values for values in self.rules.values())
+        self._has_multi = any(len(values) > 1 for values in self.rules.values())
         self._rule_pattern = None
         if self.rules:
             ordered = sorted(self.rules, key=len, reverse=True)
@@ -430,7 +431,14 @@ class OutputRewriterPlugin(BasePlugin):
         """
         if not self._rule_pattern or not xml_text:
             return xml_text
-        salt = seed if seed is not None else random.getrandbits(32)
+        # 没有「同一原词多替换」时不需要逐块播种：走整段快路径（零额外开销）
+        if not self._has_multi:
+            return self._rewrite_fragment(xml_text, random.Random(0))
+        # 非 acc 路径：整段用一个随机源即可（逐次随机），不必切块
+        if seed is None:
+            return self._rewrite_fragment(xml_text, random.Random())
+
+        salt = seed
         out: list[str] = []
         for _is_msg, piece in self._split_msg_blocks(xml_text, keep_gaps=True):
             if not piece:
@@ -496,17 +504,24 @@ class OutputRewriterPlugin(BasePlugin):
         注意：``<msg/>`` / ``<msg></msg>`` 本身就不产出消息（框架解析为 0 条），
         属于模型自己写的合法沉默，**不能删**；只有带 ``<text>`` 且内容为空的块
         才需要整块丢弃（否则 ``Text("")`` 照样会被发出去）。
+
+        这里用字符串检查而不是 ET 解析：删除型规则会逐块调用，1000 条消息时
+        ET 解析要十几毫秒，字符串检查只要 1~2ms。
         """
-        try:
-            root = ET.fromstring(block)
-        except Exception:
+        if "<text" not in block:
             return False
-        if root.tag != "msg" or not len(root):
+        if _strip_tags(block).strip():
             return False
-        for child in root:
-            if child.tag != "text":
-                return False
-            if (child.text or "").strip():
+        for start, end in _iter_tag_spans(block):
+            token = block[start:end]
+            if token.startswith("</"):
+                body = token[2:].strip(">").strip()
+            elif token.endswith("/>"):
+                body = token[1:].strip(">").strip("/ ").strip()
+            else:
+                body = token[1:].strip(">").strip()
+            name = (body.split()[0] if body else "").lower()
+            if name not in ("msg", "text"):
                 return False
         return True
 
