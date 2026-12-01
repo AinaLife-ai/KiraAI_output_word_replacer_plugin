@@ -181,6 +181,8 @@ class OutputRewriterPlugin(BasePlugin):
 
         # ---- 词面替换 ----
         self.rules = self._parse_rules(cfg.get("replacements", []))
+        # 只有存在「删除型规则」时，替换才可能把某个 <msg> 掏空
+        self._has_deletions = any(value == "" for value in self.rules.values())
         self._rule_pattern = None
         if self.rules:
             ordered = sorted(self.rules, key=len, reverse=True)
@@ -200,6 +202,8 @@ class OutputRewriterPlugin(BasePlugin):
         self.placeholder_fallback_raw = str(cfg.get("filter_placeholder_fallback_tag", "") or "")
         # 两级标签都撞名时是否退回 <msg/>；默认关（不自动改变用户配置的标签）
         self.placeholder_msg_fallback = bool(cfg.get("filter_placeholder_msg_fallback", False))
+        self._warned_placeholder: set[tuple] = set()
+        self._oversize_warned = False
 
         # 已注册标签缓存（避免自定义占位标签撞上真正的根级标签）
         self._root_tags: set[str] = set()
@@ -468,7 +472,21 @@ class OutputRewriterPlugin(BasePlugin):
 
     @staticmethod
     def _sanitize_tag_name(raw: str) -> str:
-        value = (raw or "").strip().strip("<>").strip("/").strip()
+        """从用户输入里取出标签名，容忍完整标签写法。
+
+        ``<retry/>`` / ``<retry>`` / ``</retry>`` / ``retry`` / ``<retry x="1"/>``
+        都会归一化成 ``retry``；含非法字符则返回空串（由调用方回落到默认值）。
+        """
+        value = (raw or "").strip()
+        if not value:
+            return ""
+        if value.startswith("<"):
+            # 完整标签：取尖括号里的名字，属性/自闭合/闭合斜杠都忽略
+            value = value.lstrip("<").lstrip("/").strip()
+            value = re.split(r"[\s/>]", value, maxsplit=1)[0]
+        else:
+            # 只写了名字：要求整个值就是合法名字（避免 "bad name!" 被截成 "bad"）
+            value = value.strip("/").strip()
         return value if _TAG_NAME_RE.fullmatch(value or "") else ""
 
     def _resolve_placeholder(self) -> str:
@@ -489,26 +507,32 @@ class OutputRewriterPlugin(BasePlugin):
             or FALLBACK_PLACEHOLDER_TAG
         )
         if fallback not in self._root_tags:
-            logger.warning(
-                "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，改用 <%s>",
-                name, fallback,
-            )
+            if ("fallback", name, fallback) not in self._warned_placeholder:
+                self._warned_placeholder.add(("fallback", name, fallback))
+                logger.warning(
+                    "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，改用 <%s>",
+                    name, fallback,
+                )
             return f"<{fallback}/>"
 
         if self.placeholder_msg_fallback:
-            logger.warning(
-                "[输出改写器] 占位标签 <%s> 与备选 <%s> 都和根级标签撞名，按配置退回 <msg/>",
-                name, fallback,
-            )
+            if ("msg", name, fallback) not in self._warned_placeholder:
+                self._warned_placeholder.add(("msg", name, fallback))
+                logger.warning(
+                    "[输出改写器] 占位标签 <%s> 与备选 <%s> 都和根级标签撞名，按配置退回 <msg/>",
+                    name, fallback,
+                )
             return "<msg/>"
 
         # 默认不自动退回 <msg/>：仍然输出用户配置的备选标签。
         # 若它确实是某个根级标签，框架会执行它 —— 这是用户显式选择的结果，只告警。
-        logger.warning(
-            "[输出改写器] 占位标签 <%s> 与备选 <%s> 都和根级标签撞名；"
-            "按配置不退回 <msg/>，仍输出 <%s>（同名根标签可能被执行）",
-            name, fallback, fallback,
-        )
+        if ("keep", name, fallback) not in self._warned_placeholder:
+            self._warned_placeholder.add(("keep", name, fallback))
+            logger.warning(
+                "[输出改写器] 占位标签 <%s> 与备选 <%s> 都和根级标签撞名；"
+                "按配置不退回 <msg/>，仍输出 <%s>（同名根标签可能被执行）",
+                name, fallback, fallback,
+            )
         return f"<{fallback}/>"
 
     def _filter_or_placeholder(self, text: str, use_placeholder: bool = True) -> str:
@@ -576,7 +600,11 @@ class OutputRewriterPlugin(BasePlugin):
     def _transform(self, raw: str, *, allow_filter: bool = True, use_placeholder: bool = True) -> str:
         # 超大输出直接放弃改写：宁可这一轮不替换，也不让事件循环长时间被占住。
         if len(raw) > MAX_OUTPUT_CHARS:
-            logger.warning("[输出改写器] 输出过大（%d 字符），跳过本轮改写", len(raw))
+            if not self._oversize_warned:
+                self._oversize_warned = True
+                logger.warning("[输出改写器] 输出过大（%d 字符），跳过改写（后续同类只记 debug）", len(raw))
+            else:
+                logger.debug("[输出改写器] 输出过大（%d 字符），跳过改写", len(raw))
             return raw
         # ★ 先过滤、后替换：过滤必须对着模型的原文判定。
         #   否则一条「回答→答复」的替换规则会把罐头话术改掉，滤网永远不命中。
@@ -586,9 +614,9 @@ class OutputRewriterPlugin(BasePlugin):
 
         if self._rule_pattern:
             new = self._rewrite_text_nodes(text)
-            if new != text:
-                # 只有替换真的改动了内容，才清理被掏空的 <msg>；
-                # 否则会把模型自己写的 <msg/>（合法沉默）也误删。
+            if new != text and self._has_deletions:
+                # 只有「删除型规则」真的可能把某个 <msg> 的 text 掏空；
+                # 普通替换不可能让非空文本变空，省掉逐块解析。
                 new = self._drop_empty_blocks(new)
             text = new
         return text
