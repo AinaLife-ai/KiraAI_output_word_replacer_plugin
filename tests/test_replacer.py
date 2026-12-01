@@ -100,14 +100,14 @@ def norm(text):
 def main():
     print("[1] 规则解析")
     p = mk({"replacements": ["星月/星师傅", "a=>b", "c→d", "x\\/y/z", "删掉/", "# 注释/忽略"]})
-    check("斜杠分隔", p.rules.get("星月") == "星师傅")
-    check("=> 分隔", p.rules.get("a") == "b")
-    check("→ 分隔", p.rules.get("c") == "d")
-    check("转义斜杠", p.rules.get("x/y") == "z")
-    check("右侧为空=删除", p.rules.get("删掉") == "")
+    check("斜杠分隔", p.rules.get("星月") == ["星师傅"])
+    check("=> 分隔", p.rules.get("a") == ["b"])
+    check("→ 分隔", p.rules.get("c") == ["d"])
+    check("转义斜杠", p.rules.get("x/y") == ["z"])
+    check("右侧为空=删除", p.rules.get("删掉") == [""])
     check("注释跳过", "# 注释" not in p.rules)
     p2 = mk({"replacements": ["a/1", "a/2"]})
-    check("重复原词保留第一条", p2.rules.get("a") == "1")
+    check("同一原词收集多个替换", p2.rules.get("a") == ["1", "2"], p2.rules)
     p3 = mk({"replacements": "星月/星师傅"})
     check("非列表配置不崩", p3.rules == {})
     p4 = mk({"replacements": ["没有分隔符"]})
@@ -117,36 +117,36 @@ def main():
     p = mk({"replacements": ["星月/星师傅", "星师傅/老师"]})
     check("单遍：不链式连改", run(p, "<msg><text>星月来了</text></msg>") == "<msg><text>星师傅来了</text></msg>")
     p = mk({"replacements": ["星月/\\s"]})
-    check("\\s 替换成空格", p.rules.get("星月") == " " and
+    check("\\s 替换成空格", p.rules.get("星月") == [" "] and
           run(p, "<msg><text>星月来了</text></msg>") == "<msg><text> 来了</text></msg>")
     p = mk({"replacements": ["星月/"]})
-    check("右侧留空＝删除", p.rules.get("星月") == "" and
+    check("右侧留空＝删除", p.rules.get("星月") == [""] and
           run(p, "<msg><text>星月来了</text></msg>") == "<msg><text>来了</text></msg>")
     p = mk({"replacements": [" 我认/"]})
-    check("空格是规则内容（前导）", p.rules == {" 我认": ""}, p.rules)
+    check("空格是规则内容（前导）", p.rules == {" 我认": [""]}, p.rules)
     check("带空格规则能删干净", run(p, "<msg><text>你说的对 我认</text></msg>") == "<msg><text>你说的对</text></msg>")
     check("带空格规则不误伤「我认为」", run(p, "<msg><text>我认为</text></msg>") == "<msg><text>我认为</text></msg>")
     p = mk({"replacements": ["我认 /"]})
-    check("空格是规则内容（尾随）", p.rules == {"我认 ": ""}, p.rules)
+    check("空格是规则内容（尾随）", p.rules == {"我认 ": [""]}, p.rules)
     check("尾随空格规则能删干净", run(p, "<msg><text>我认 你说的对</text></msg>") == "<msg><text>你说的对</text></msg>")
     p = mk({"replacements": ["，我认/"]})
     check("标点写进规则", run(p, "<msg><text>说的对，我认</text></msg>") == "<msg><text>说的对</text></msg>")
     p = mk({"replacements": ["星月/ 星师傅"]})
     check("替换结果可带前导空格", run(p, "<msg><text>星月来了</text></msg>") == "<msg><text> 星师傅来了</text></msg>")
     p = mk({"replacements": [" 星月/ 星师傅 "]})
-    check("规则两侧空白有意义", p.rules == {" 星月": " 星师傅 "}, p.rules)
+    check("规则两侧空白有意义", p.rules == {" 星月": [" 星师傅 "]}, p.rules)
     p = mk({"replacements": ["星月/星 师 傅"]})
-    check("替换词内部空格保留", p.rules == {"星月": "星 师 傅"}, p.rules)
+    check("替换词内部空格保留", p.rules == {"星月": ["星 师 傅"]}, p.rules)
     p = mk({"replacements": ["  # 注释/忽略"]})
     check("前导空白的注释行被跳过", p.rules == {}, p.rules)
     p = mk({"replacements": [" /_"]})
-    check("原词可以只有空白（把空格换成下划线）", p.rules == {" ": "_"} and
+    check("原词可以只有空白（把空格换成下划线）", p.rules == {" ": ["_"]} and
           run(p, "<msg><text>a b c</text></msg>") == "<msg><text>a_b_c</text></msg>")
     p = mk({"replacements": ["   /_"]})
-    check("多空格原词按连续空白匹配", p.rules == {"   ": "_"} and
+    check("多空格原词按连续空白匹配", p.rules == {"   ": ["_"]} and
           run(p, "<msg><text>a   b</text></msg>") == "<msg><text>a_b</text></msg>")
     p = mk({"replacements": ["星月/星师傅\r\n"]})
-    check("行尾换行符被去掉", p.rules == {"星月": "星师傅"}, p.rules)
+    check("行尾换行符被去掉", p.rules == {"星月": ["星师傅"]}, p.rules)
     p = mk({"replacements": ["星师傅/老师", "星月/星师傅"]})
     check("单遍：顺序无关", run(p, "<msg><text>星月</text></msg>") == "<msg><text>星师傅</text></msg>")
     p = mk({"replacements": ["a/\\1"]})
@@ -181,6 +181,36 @@ def main():
     check("实体里的 amp 不被当成正文", out == "<msg><text>A and B</text></msg>", out)
     p = mk({"replacements": ["a&b/OK"]})
     check("规则可匹配反转义后的 &", run(p, "<msg><text>a&amp;b</text></msg>") == "<msg><text>OK</text></msg>")
+
+    print("[2.5] 同一原词多替换：随机")
+    p = mk({"replacements": ["星月/星师傅", "星月/星老师"]})
+    seen = {run(p, "<msg><text>星月来了</text></msg>") for _ in range(60)}
+    check("多个替换都会出现", len(seen) == 2, seen)
+    p = mk({"replacements": ["星月/星师傅", "星月/星老师", "星月/"]})
+    seen = {run(p, "<msg><text>星月来了</text></msg>") for _ in range(150)}
+    check("删除也是候选之一", len(seen) == 3, seen)
+    p = mk({"replacements": ["星月/星师傅", "星月/星老师"]})
+    mixed = any(
+        ("星师傅" in (out := run(p, "<msg><text>星月甲 星月乙</text></msg>")))
+        and ("星老师" in out)
+        for _ in range(60)
+    )
+    check("默认：同一句里可以出现多个名字", mixed)
+    p = mk({"replacements": ["星月/星师傅", "星月/星老师"], "random_per_occurrence": False})
+    ok = True
+    for _ in range(30):
+        out = run(p, "<msg><text>星月甲 星月乙</text></msg>")
+        if out not in ("<msg><text>星师傅甲 星师傅乙</text></msg>",
+                       "<msg><text>星老师甲 星老师乙</text></msg>"):
+            ok = False
+            break
+    check("关掉开关后每句只用一个", ok, out)
+    out = run(p, "<msg><text>星月甲</text></msg><msg><text>星月乙</text></msg>")
+    check("关掉开关后整轮同一变体", out in (
+        "<msg><text>星师傅甲</text></msg><msg><text>星师傅乙</text></msg>",
+        "<msg><text>星老师甲</text></msg><msg><text>星老师乙</text></msg>"), out)
+    p = mk({"replacements": ["a/x", "a/x"]})
+    check("完全重复的替换去重", p.rules.get("a") == ["x"], p.rules)
 
     print("[3] 过滤匹配（严格）")
     p = mk({"filter_enabled": True})
@@ -297,6 +327,11 @@ def main():
     check("空块删除后解析为 0 条", len(chains_of(out)) == 0)
     p = mk({"replacements": ["不会命中/x"]})
     check("模型自己的 <msg/> 不被误删", run(p, "<msg/>") == "<msg/>")
+    p = mk({"replacements": ["星月/"]})
+    out = run(p, "<msg><text>星月</text><at>1</at></msg>")
+    check("带其它元素的块不删", "<at>1</at>" in out, out)
+    p = mk({"replacements": ["星月/"]})
+    check("删空且只有 text 的块被删", run(p, "<msg><text>星月</text></msg>") == "")
     p = mk({"replacements": ["星月/星师傅"]})
     check("有替换时 <msg/> 也保留",
           run(p, "<msg/><msg><text>星月</text></msg>") == "<msg/><msg><text>星师傅</text></msg>",

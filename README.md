@@ -1,4 +1,4 @@
-# KiraAI_output_word_replacer_plugin / 输出改写器 2.0.1
+# KiraAI_output_word_replacer_plugin / 输出改写器 2.0.2
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_output_word_replacer_plugin)
 
@@ -42,6 +42,8 @@ WebUI 里是列表，每行一条：
 多余的口头禅/
 ```
 
+- **同一原词可以写多行**（`星月/星师傅`、`星月/星老师`、`星月/`），默认**每次出现独立随机**——同一句话里也可能同时出现两个名字；
+  可在「同一句里随机多个名字」关掉，变成整轮只选一个；
 - 分隔符：`/`、`=>`、`→` 任选；**空格是内容的一部分**，不会被自动忽略：
   ` 我认/` 只匹配带前导空格的「 我认」，不会误伤「我认为」；
   `星月/ 星师傅` 的替换结果带一个前导空格；
@@ -142,6 +144,7 @@ re:The prompt could not be submitted\..*
 |---|---|---|---|
 | `enabled` | switch | `true` | 总开关 |
 | `replacements` | list | `星月/星师傅` | 替换规则 |
+| `random_per_occurrence` | switch | `true` | 每次出现独立随机；关闭后整轮只选一个 |
 | `filter_enabled` | switch | `false` | 过滤开关 |
 | `filter_patterns` | list | 三条 | 无意义回复模板 |
 | `filter_match` | string | `严格（逐字）` | 严格 / 宽松 |
@@ -217,12 +220,19 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 真实重载路
 <details>
 <summary><b>更新日志（点击展开）</b></summary>
 
+### 2.0.2
+
+- **同一原词多替换**：写多行时默认每次出现独立随机（同一句里也可以出现多个名字）；
+  「同一句里随机多个名字」开关（默认开）关闭后整轮只选一个。
+- acc 抢发 / 已发台账 / 最终正文共用同一颗随机种子（按 `<msg>` 块播种），三遍结果一致，不会重复投递。
+
 ### 2.0.1
 
 - **规则改为空格敏感**：空格是内容的一部分，不再自动 `trim`。
   ` 我认/` 只匹配带前导空格的「 我认」，不会误伤「我认为」；`星月/ 星师傅` 的替换结果带前导空格。
 - 右侧**完全留空**才是删除；想输出空格写 `星月/ `（斜杠后一个空格）或 `\s`。
 - 行首/行尾只去掉换行符，其余空白保留。
+
 
 ### 2.0.0
 
