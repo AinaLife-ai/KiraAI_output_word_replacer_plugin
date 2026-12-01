@@ -1,12 +1,12 @@
-# KiraAI_output_word_replacer_plugin / 输出改写器 2.0.2
+# KiraAI_output_word_replacer_plugin / 输出改写器 2.1.0
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_output_word_replacer_plugin)
 
 在模型输出**写入历史之前**改写它：
 
-1. **词面替换** —— 把机器人说出口的词换成另一个词（例：`星月` → `星师傅`）。
+1. **词面替换** —— 把bot说出口的词换成另一个词（例：`星月` → `星师傅`）。
    改的是 `resp.text_response`，所以**发送内容、会话记忆、出站归档三处一致**：
-   机器人下一轮读到的自己，就是被替换过的版本。
+   bot下一轮读到的自己，就是被替换过的版本。
 2. **无意义回复过滤**（默认关闭）—— 整条回复只有「罐头废话」时不发送，
    并在历史里留下一个可配置的占位标记。
 
@@ -144,7 +144,19 @@ re:The prompt could not be submitted\..*
 |---|---|---|---|
 | `enabled` | switch | `true` | 总开关 |
 | `replacements` | list | `星月/星师傅` | 替换规则 |
+| `tool_rules` | list | `[]` | bot 通过工具添加的项 |
 | `random_per_occurrence` | switch | `true` | 每次出现独立随机；关闭后整轮只选一个 |
+| `tools_enabled` | switch | `false` | 允许 LLM 工具管理 |
+| `tool_allowed_users` | list | `[]` | 工具白名单（空 = 不限制） |
+| `whitelist_natural_full` | switch | `true` | 白名单在场时工具可全量编辑 |
+| `bot_can_edit_all` | switch | `false` | 不管白名单都允许 bot 全量编辑 |
+| `commands_enabled` | switch | `false` | 允许命令管理 |
+| `command_allowed_users` | list | `[]` | 命令白名单（空 = 不限制） |
+| `command_prefixes` | list | `["/rep","/仇恨之书"]` | 命令前缀 |
+| `forward_list` | switch | `true` | list 用合并转发 |
+| `forward_threshold` | integer | `0` | 0 = 总是转发 |
+| `forward_node_max_chars` | integer | `800` | 单节点最大字符 |
+| `messages` | section | 默认文案 | 11 条命令回复可自定义 |
 | `filter_enabled` | switch | `false` | 过滤开关 |
 | `filter_patterns` | list | 三条 | 无意义回复模板 |
 | `filter_match` | string | `严格（逐字）` | 严格 / 宽松 |
@@ -171,6 +183,60 @@ re:The prompt could not be submitted\..*
   实测 `load_plugin_from_dir` 连续调用与 WebUI 的 `reload()` 都稳定为 1 request + 1 response。
 - **旧 acc 包装失效**：`terminate` 会把包装层标记为直通；即使它还被夹在别的插件
   （如 xml 修复器）的闭包里，也不会继续套用旧规则。
+
+## 4.6 运行时管理（工具 / 命令）
+
+两条入口默认都关闭；`tool_allowed_users` 与 `command_allowed_users` 独立，**空 = 不限制**。
+
+### 数据模型
+
+- 项 = `原词/候选`；候选可为空（= 删掉该词，列表里显示 `原词/`）。
+- 两个 list：`replacements`（用户/命令写）、`tool_rules`（bot 工具写）；合并去重，**没有覆盖**。
+- 不做整组 update/delete，一切按项操作；一次工具调用可传多项（最多 50）。
+
+### 工具 `replacer_manage`
+
+| action | 语义 | 权限 |
+|---|---|---|
+| `list` | 查看/搜索（`query`、`limit`） | 工具可用即可 |
+| `add` | 新增一项；已存在跳过；写 `tool_rules` | 永远允许 |
+| `update` | 旧候选 → 新候选；新候选已存在则删旧留新 | 项在 `tool_rules` 允许；在 `replacements` 需全量 |
+| `delete` | 删除该项 | 同上 |
+
+全量权限：
+
+```
+bot_can_edit_all
+or (whitelist_natural_full and (tool_allowed_users 为空 or 本轮有名单内用户))
+```
+
+### 命令
+
+前缀默认 `["/rep", "/仇恨之书"]`，可自定义、斜杠非必须。
+
+```
+/rep list [关键词]
+/rep add 原词/候选
+/rep add 原词/          # 把该词删掉
+/rep del 原词/候选
+/rep reset confirm
+/rep help
+```
+
+- 命令写 `replacements`；`reset` 只清 `tool_rules`；
+- 命令 discard+stop，不进 LLM、不进记忆；
+- 所有命令回复可在 `messages` section 自定义（占位符 `{old}` `{option}` `{count}` `{prefix}`）。
+
+### 列表与合并转发
+
+- 每原词一行，候选带来源（配置 / bot / 配置＋bot）；空候选显示 `原词/`；
+- `/rep list` 默认合并转发（`forward_threshold=0` 总是转发）；非 QQ 或发送失败回退普通文本。
+
+### 存储与热生效
+
+- 规则直接写回插件配置（`replacements` / `tool_rules`），原子写 + 同步内存配置，WebUI 立即可见；
+- 增删改立即重建正则，下一轮生效；
+- 配置页的两个 list 就是管理界面，不需要自定义页面。
 
 ## 5. 常见问题
 
@@ -203,9 +269,10 @@ re:The prompt could not be submitted\..*
 ## 6. 测试
 
 ```bash
-PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py    # 功能与结构（97 条）
-PYTHONPATH=/path/to/KiraAI:. python3 tests/test_lifecycle.py   # 生命周期/acc/幂等（20 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py    # 功能与结构（110 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_lifecycle.py   # 生命周期/acc/幂等（23 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 真实重载路径（6 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_manage.py      # 工具/命令/权限（52 条）
 ```
 
 覆盖：规则解析、单遍语义、文本节点隔离、三条模板 × 变形、整条/部分/全量、三种占位、
@@ -219,6 +286,16 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 真实重载路
 
 <details>
 <summary><b>更新日志（点击展开）</b></summary>
+
+### 2.1.0
+
+- 新增运行时规则管理：LLM 工具 `replacer_manage` 与 `/rep`、`/仇恨之书` 命令，默认都关闭。
+- 一切按「原词/候选」逐项操作，支持一次传多项；同原词多候选合并去重。
+- 工具默认只能改 bot 自己添加的项；白名单在场（`whitelist_natural_full`）或 `bot_can_edit_all` 时可全量。
+- 命令写 `replacements`；`reset confirm` 只清 `tool_rules`。
+- list 支持搜索/分页；命令列表默认合并转发（阈值 0），非 QQ/失败回退文本。
+- 命令回复全部可在 `messages` section 自定义。
+- 规则直接写回配置页的 `replacements` / `tool_rules`，增删改即时生效。
 
 ### 2.0.2
 

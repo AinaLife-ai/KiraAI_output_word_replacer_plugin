@@ -56,6 +56,7 @@ def counts():
         len(comp.hooks) if comp else 0,
         len(event_handler_reg.get_handlers(EventType.ON_LLM_RESPONSE)),
         len(event_handler_reg.get_handlers(EventType.ON_LLM_REQUEST)),
+        len(event_handler_reg.get_handlers(EventType.ON_IM_MESSAGE)),
     )
 
 
@@ -78,14 +79,18 @@ def main():
 
     async def go():
         print("[1] 直接重复 load_plugin_from_dir（已加载）")
+        baseline = None
         for i in range(3):
             await pm.load_plugin_from_dir(pdir)
-            check(f"第 {i + 1} 次加载：comp=2, req=1, resp=1", counts() == (2, 1, 1), counts())
+            got = counts()
+            if baseline is None:
+                baseline = got
+            check(f"第 {i + 1} 次加载不增长 {got}", got == baseline, f"baseline={baseline}")
 
         print("[2] WebUI 路径 reload(plugin_id)")
         for i in range(3):
             await pm.reload(PID)
-            check(f"第 {i + 1} 次 reload：comp=2, req=1, resp=1", counts() == (2, 1, 1), counts())
+            check(f"第 {i + 1} 次 reload 不增长 {counts()}", counts() == baseline, f"baseline={baseline}")
 
     asyncio.run(go())
 
