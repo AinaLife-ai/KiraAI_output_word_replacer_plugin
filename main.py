@@ -342,10 +342,31 @@ class OutputRewriterPlugin(BasePlugin):
         if not seg:
             return seg
         decoded = html.unescape(seg)
-        new = self._rule_pattern.sub(lambda m: self.rules[m.group(0)], decoded)
-        if new == decoded:
+        rules = self.rules
+        out: list[str] = []
+        last = 0
+        changed = False
+        for match in self._rule_pattern.finditer(decoded):
+            start, end = match.span()
+            if start < last:
+                continue
+            replacement = rules[match.group(0)]
+            if replacement == "":
+                # 删除时顺带吃掉紧邻的一侧空白（优先前一个），避免留下
+                # 「你说的对 我认」→「你说的对 」这种尾巴/双空格。
+                # 只吃空格与制表符，不吃换行，保持原有分段。
+                if start > last and decoded[start - 1] in " \t\u3000":
+                    start -= 1
+                elif decoded[end:end + 1] in (" ", "\t", "\u3000"):
+                    end += 1
+            out.append(decoded[last:start])
+            out.append(replacement)
+            last = end
+            changed = True
+        if not changed:
             return seg
-        return xml_escape(new)
+        out.append(decoded[last:])
+        return xml_escape("".join(out))
 
     def _rewrite_plain(self, text: str) -> str:
         """纯文本片段内做单遍替换；代码围栏内保持原样。"""
