@@ -2,7 +2,7 @@
 
 本插件只做两件事，但都发生在**模型响应写入历史之前**：
 
-1. 词面替换：把机器人输出里的词换成另一个词（例如 星月 → 星师傅）。
+1. 词面替换：把bot输出里的词换成另一个词（例如 星月 → 星师傅）。
    因为改的是 ``resp.text_response``，所以发送内容、会话记忆、出站归档
    三处完全一致 —— 模型下一轮读到的历史也是替换后的。
 
@@ -28,14 +28,18 @@
 from __future__ import annotations
 
 import html
+import json
+import os
 import random
 import re
 import zlib
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from core.chat.message_utils import KiraMessageBatchEvent
+from core.chat.message_elements import Text
+from core.chat.message_utils import KiraMessageBatchEvent, KiraMessageEvent, MessageChain
 from core.plugin import BasePlugin, EventType, Priority, logger, on
 from core.provider import LLMResponse
 
@@ -44,6 +48,61 @@ ACC_PLUGIN_ID = "kira_accelerator"
 
 # 默认「重试」标签：未注册的根级标签，框架会静默忽略（不发送），
 # 但它在历史里是非空的，模型能看出这一轮出了状况。
+TOOL_NAME = "replacer_manage"
+TOOL_DESC = (
+    "管理输出改写器的替换项：查看/搜索、新增、修改、删除单个「原词/候选」，支持一次多个。"
+    "候选留空（列表里的「原词/」）表示把该词删掉。默认 bot 只能改自己添加的项；"
+    "配置里的项需要白名单用户在场或开启全量编辑。"
+)
+TOOL_PARAMS = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["list", "add", "update", "delete"],
+                   "description": "list 查看/搜索；add 新增项；update 改某一项的候选；delete 删除某一项"},
+        "items": {
+            "type": "array",
+            "description": "要操作的项，最多 50 个",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old": {"type": "string", "description": "原词（空格也算内容）"},
+                    "replacement": {"type": "string",
+                                    "description": "add/delete 的候选；update 时要改的旧候选。空字符串＝删除该词（显示为「原词/」）"},
+                    "new_replacement": {"type": "string", "description": "update 时：改成这个新候选"},
+                },
+                "required": ["old", "replacement"],
+            },
+        },
+        "query": {"type": "string", "description": "list 时按原词或候选搜索"},
+        "limit": {"type": "integer", "description": "list 返回条数，默认 20，最大 100"},
+    },
+    "required": ["action"],
+}
+
+DEFAULT_COMMAND_PREFIXES = ["/rep", "/仇恨之书"]
+DEFAULT_MESSAGES = {
+    "msg_permission_denied": "你没有权限使用这个命令。",
+    "msg_added": "已添加。",
+    "msg_updated": "已修改。",
+    "msg_deleted": "已删除。",
+    "msg_exists": "这条替换已经存在。",
+    "msg_not_found": "没有找到「{old}/{option}」这一项。",
+    "msg_no_candidate": "请指定候选：{prefix} add 原词/候选",
+    "msg_reset_confirm": "这会清空 bot 添加的项；确认请发 {prefix} reset confirm",
+    "msg_reset_done": "bot 添加的项已清空。",
+    "msg_list_title": "替换规则（共 {count} 条）",
+    "msg_help": (
+        "用法：\n"
+        "{prefix} list [关键词]\n"
+        "{prefix} add 原词/候选        例：星月/星师傅\n"
+        "{prefix} add 原词/            例：星月/（把该词删掉）\n"
+        "{prefix} del 原词/候选        例：星月/星师傅\n"
+        "{prefix} reset confirm\n"
+        "（/仇恨之书 同样可用）"
+    ),
+}
+MAX_ITEMS_PER_CALL = 50
+
 DEFAULT_PLACEHOLDER_TAG = "retry"
 # 与已注册根标签撞名时的退路（本插件自己的前缀）。
 FALLBACK_PLACEHOLDER_TAG = "owr_retry"
@@ -187,16 +246,40 @@ class OutputRewriterPlugin(BasePlugin):
 
         self.enabled = bool(cfg.get("enabled", True))
 
-        # ---- 词面替换 ----
-        self.rules = self._parse_rules(cfg.get("replacements", []))
-        # 同一个原词可以配多个替换词：每次回复随机选一个
-        # 只有存在「删除型规则」时，替换才可能把某个 <msg> 掏空
-        self._has_deletions = any("" in values for values in self.rules.values())
-        self._has_multi = any(len(values) > 1 for values in self.rules.values())
+        # ---- 规则（replacements + tool_rules，合并去重）----
+        self._cfg: dict = dict(cfg)
+        self._config_rules, self._config_comments = self._parse_rules_with_comments(
+            cfg.get("replacements", []))
+        self._tool_rules, self._tool_comments = self._parse_rules_with_comments(
+            cfg.get("tool_rules", []))
+        self._config_path: Path | None = None
+        self.rules: dict[str, list[str]] = {}
+        self._has_deletions = False
+        self._has_multi = False
         self._rule_pattern = None
-        if self.rules:
-            ordered = sorted(self.rules, key=len, reverse=True)
-            self._rule_pattern = re.compile("|".join(re.escape(k) for k in ordered))
+        self._rebuild_rules()
+
+        # ---- 运行时管理（工具 / 命令）----
+        self.tools_enabled = bool(cfg.get("tools_enabled", False))
+        self.tool_allowed_users = [str(x).strip() for x in (cfg.get("tool_allowed_users") or []) if str(x).strip()]
+        self.whitelist_natural_full = bool(cfg.get("whitelist_natural_full", True))
+        self.bot_can_edit_all = bool(cfg.get("bot_can_edit_all", False))
+        self.commands_enabled = bool(cfg.get("commands_enabled", False))
+        self.command_allowed_users = [str(x).strip() for x in (cfg.get("command_allowed_users") or []) if str(x).strip()]
+        raw_prefixes = cfg.get("command_prefixes")
+        if raw_prefixes is None:
+            raw_prefixes = DEFAULT_COMMAND_PREFIXES
+        self.command_prefixes = [str(x) for x in raw_prefixes if str(x).strip()] or list(DEFAULT_COMMAND_PREFIXES)
+        self.forward_list = bool(cfg.get("forward_list", True))
+        try:
+            self.forward_threshold = int(cfg.get("forward_threshold", 0) or 0)
+        except (TypeError, ValueError):
+            self.forward_threshold = 0
+        try:
+            self.forward_node_max_chars = int(cfg.get("forward_node_max_chars", 800) or 800)
+        except (TypeError, ValueError):
+            self.forward_node_max_chars = 800
+        self._tool_registered = False
 
         # ---- 无意义回复过滤 ----
         self.filter_enabled = bool(cfg.get("filter_enabled", False))
@@ -228,11 +311,529 @@ class OutputRewriterPlugin(BasePlugin):
         self._acc_original = None
         self._acc_active = True
 
+    # ================= 运行时规则（工具 / 命令） =================
+
+    def _rebuild_rules(self) -> None:
+        """把 replacements 与 tool_rules 合并成当前生效的规则表（去重，无覆盖）。"""
+        merged: dict[str, list[str]] = {}
+        for source in (self._config_rules, self._tool_rules):
+            for old, options in source.items():
+                bucket = merged.setdefault(old, [])
+                for option in options:
+                    if option not in bucket:
+                        bucket.append(option)
+        self.rules = merged
+        self._has_deletions = any("" in values for values in merged.values())
+        self._has_multi = any(len(values) > 1 for values in merged.values())
+        self._rule_pattern = None
+        if merged:
+            ordered = sorted(merged, key=len, reverse=True)
+            self._rule_pattern = re.compile("|".join(re.escape(k) for k in ordered))
+
+    @staticmethod
+    def _escape_rule_part(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("/", "\\/")
+
+    def _rule_lines(self, mapping: dict[str, list[str]], comments: list[str] | None = None) -> list[str]:
+        lines = list(comments or [])
+        for old, options in mapping.items():
+            for option in options:
+                lines.append(f"{self._escape_rule_part(old)}/{self._escape_rule_part(option)}")
+        return lines
+
+    def _resolve_config_path(self) -> Path | None:
+        try:
+            from core.utils.path_utils import get_config_path
+            return Path(get_config_path()) / "plugins" / f"{PLUGIN_ID}.json"
+        except Exception:
+            return None
+
+    def _save_lists(self) -> None:
+        self._cfg["replacements"] = self._rule_lines(self._config_rules, self._config_comments)
+        self._cfg["tool_rules"] = self._rule_lines(self._tool_rules, self._tool_comments)
+        path = self._config_path
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(json.dumps(self._cfg, ensure_ascii=False, indent=4), encoding="utf-8")
+                os.replace(tmp, path)
+            except Exception:
+                logger.warning("[输出改写器] 配置写回失败", exc_info=True)
+        mgr = getattr(self.ctx, "plugin_mgr", None) if self.ctx is not None else None
+        if mgr is not None:
+            try:
+                mgr.plugin_configs[PLUGIN_ID] = dict(self._cfg)
+            except Exception:
+                logger.debug("[输出改写器] 同步插件配置失败", exc_info=True)
+
+    def _batch_senders(self, event) -> set[str]:
+        senders: set[str] = set()
+        for message in (getattr(event, "messages", None) or []):
+            if getattr(message, "is_notice", False):
+                continue
+            sender = getattr(message, "sender", None)
+            uid = getattr(sender, "user_id", None) if sender is not None else None
+            if uid is not None:
+                senders.add(str(uid))
+        return senders
+
+    def _tool_allowed(self, event) -> bool:
+        if not self.tools_enabled:
+            return False
+        if not self.tool_allowed_users:
+            return True
+        return bool(self._batch_senders(event) & set(self.tool_allowed_users))
+
+    def _full_permission(self, event) -> bool:
+        if self.bot_can_edit_all:
+            return True
+        if not self.whitelist_natural_full:
+            return False
+        if not self.tool_allowed_users:
+            return True
+        return bool(self._batch_senders(event) & set(self.tool_allowed_users))
+
+    @staticmethod
+    def _command_sender(event) -> str:
+        message = getattr(event, "message", None)
+        sender = getattr(message, "sender", None) if message is not None else None
+        uid = getattr(sender, "user_id", None) if sender is not None else None
+        return str(uid) if uid is not None else ""
+
+    def _command_allowed(self, sender: str) -> bool:
+        if not self.command_allowed_users:
+            return True
+        return sender in self.command_allowed_users
+
+    def _locate(self, old: str, option: str) -> tuple[bool, bool]:
+        return (option in self._config_rules.get(old, []),
+                option in self._tool_rules.get(old, []))
+
+    def _add_item(self, old: str, option: str, *, to_config: bool) -> str:
+        old, option = str(old), str(option)
+        if not old:
+            return "invalid"
+        in_config, in_tool = self._locate(old, option)
+        if in_config or in_tool:
+            return "exists"
+        target = self._config_rules if to_config else self._tool_rules
+        target.setdefault(old, []).append(option)
+        self._rebuild_rules()
+        self._save_lists()
+        return "ok"
+
+    def _update_item(self, old: str, option: str, new_option: str, *, full: bool) -> str:
+        old, option, new_option = str(old), str(option), str(new_option)
+        in_config, in_tool = self._locate(old, option)
+        if not in_config and not in_tool:
+            return "not_found"
+        if in_config and not full:
+            return "denied"
+        if option == new_option:
+            return "same"
+        if in_config:
+            remaining = [x for x in self._config_rules.get(old, []) if x != option]
+            if remaining:
+                self._config_rules[old] = remaining
+            else:
+                self._config_rules.pop(old, None)
+        if in_tool:
+            remaining = [x for x in self._tool_rules.get(old, []) if x != option]
+            if remaining:
+                self._tool_rules[old] = remaining
+            else:
+                self._tool_rules.pop(old, None)
+        new_in_config, new_in_tool = self._locate(old, new_option)
+        if not new_in_config and not new_in_tool:
+            target = self._config_rules if in_config else self._tool_rules
+            target.setdefault(old, []).append(new_option)
+        self._rebuild_rules()
+        self._save_lists()
+        return "merged" if (new_in_config or new_in_tool) else "ok"
+
+    def _delete_item(self, old: str, option: str, *, full: bool) -> str:
+        old, option = str(old), str(option)
+        in_config, in_tool = self._locate(old, option)
+        if not in_config and not in_tool:
+            return "not_found"
+        if in_config and not full:
+            return "denied"
+        if in_config:
+            remaining = [x for x in self._config_rules.get(old, []) if x != option]
+            if remaining:
+                self._config_rules[old] = remaining
+            else:
+                self._config_rules.pop(old, None)
+        if in_tool:
+            remaining = [x for x in self._tool_rules.get(old, []) if x != option]
+            if remaining:
+                self._tool_rules[old] = remaining
+            else:
+                self._tool_rules.pop(old, None)
+        self._rebuild_rules()
+        self._save_lists()
+        return "ok"
+
+    def _format_rule_list(self, query: str = "", limit: int = 20) -> str:
+        q = (query or "").strip().lower()
+        rows: list[str] = []
+        total = 0
+        for old, options in self.rules.items():
+            if q and q not in old.lower() and not any(q in o.lower() for o in options):
+                continue
+            total += 1
+            if len(rows) >= limit:
+                continue
+            cells = []
+            for option in options:
+                in_config, in_tool = self._locate(old, option)
+                source = "配置＋bot" if (in_config and in_tool) else ("配置" if in_config else "bot")
+                shown = "/" if option == "" else option
+                cells.append(f"{shown}［{source}］")
+            rows.append(f"{old} → {'、'.join(cells)}")
+        if total == 0:
+            return "没有匹配的替换项。" if q else "当前没有替换项。"
+        head = self._msg("msg_list_title", count=total) + "；「原词/」表示删掉该词。"
+        more = f"\n…还有 {total - len(rows)} 条，可用 query 搜索。" if total > len(rows) else ""
+        return head + "\n" + "\n".join(rows) + more
+
+    def _msg(self, key: str, **fmt: Any) -> str:
+        text = ""
+        section = self._cfg.get("messages")
+        if isinstance(section, dict):
+            text = str(section.get(key) or "")
+        if not text:
+            text = DEFAULT_MESSAGES.get(key, "")
+        for name, value in fmt.items():
+            text = text.replace("{" + name + "}", str(value))
+        return text
+
+    async def _tool_manage(self, event=None, action=None, items=None, query=None, limit=None, **_):
+        if event is None:
+            return "缺少会话上下文，无法操作替换项。"
+        if not self.tools_enabled:
+            return "替换项管理工具未启用。"
+        if not self._tool_allowed(event):
+            return "当前这一轮没有白名单用户，无法操作替换项。"
+        action = str(action or "").strip().lower()
+        if action == "list":
+            try:
+                count = int(limit or 20)
+            except (TypeError, ValueError):
+                count = 20
+            return self._format_rule_list(str(query or ""), max(1, min(100, count)))
+        if action not in ("add", "update", "delete"):
+            return "action 必须是 list / add / update / delete。"
+        if isinstance(items, str):
+            try:
+                items = json.loads(items)
+            except Exception:
+                items = None
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            return "缺少 items。"
+        full = self._full_permission(event)
+        added = existed = updated = merged = deleted = missing = denied = 0
+        for entry in items[:MAX_ITEMS_PER_CALL]:
+            if not isinstance(entry, dict):
+                missing += 1
+                continue
+            old = str(entry.get("old") or "")
+            if "replacement" not in entry:
+                missing += 1
+                continue
+            option = entry.get("replacement")
+            if option is None:
+                missing += 1
+                continue
+            option = str(option)
+            if action == "add":
+                result = self._add_item(old, option, to_config=False)
+                if result == "ok":
+                    added += 1
+                elif result == "exists":
+                    existed += 1
+                else:
+                    missing += 1
+            elif action == "update":
+                new_option = entry.get("new_replacement")
+                if new_option is None:
+                    missing += 1
+                    continue
+                result = self._update_item(old, option, str(new_option), full=full)
+                if result == "ok":
+                    updated += 1
+                elif result == "merged":
+                    updated += 1
+                    merged += 1
+                elif result == "denied":
+                    denied += 1
+                elif result == "same":
+                    existed += 1
+                else:
+                    missing += 1
+            else:
+                result = self._delete_item(old, option, full=full)
+                if result == "ok":
+                    deleted += 1
+                elif result == "denied":
+                    denied += 1
+                else:
+                    missing += 1
+        if action == "add":
+            parts = [f"已新增 {added} 项"]
+            if existed:
+                parts.append(f"{existed} 项已存在")
+            if missing:
+                parts.append(f"{missing} 项无效")
+        elif action == "update":
+            parts = [f"已修改 {updated} 项"]
+            if merged:
+                parts.append(f"{merged} 项与已有候选合并")
+            if missing:
+                parts.append(f"{missing} 项未找到")
+            if denied:
+                parts.append(f"{denied} 项无权限")
+        else:
+            parts = [f"已删除 {deleted} 项"]
+            if missing:
+                parts.append(f"{missing} 项未找到")
+            if denied:
+                parts.append(f"{denied} 项无权限")
+        return "；".join(parts) + "。"
+
+    def _extract_text(self, event) -> str:
+        try:
+            return "".join(elem.text for elem in event.message.chain if isinstance(elem, Text)).strip()
+        except Exception:
+            return ""
+
+    async def _reply(self, sid: str, text: str) -> None:
+        if not sid or not text or self.ctx is None:
+            return
+        try:
+            await self.ctx.message_processor.send_message_chain(
+                session=sid, chain=MessageChain([Text(text)]))
+        except Exception:
+            logger.exception("[输出改写器] 命令回复失败")
+
+    def _chunk_text(self, text: str, limit: int) -> list[str]:
+        if limit <= 0 or len(text) <= limit:
+            return [text]
+        return [text[i:i + limit] for i in range(0, len(text), limit)]
+
+    @staticmethod
+    def _forward_node(text: str, name: str, uin: str, fmt: int = 0) -> dict:
+        try:
+            uid = int(uin)
+        except (TypeError, ValueError):
+            uid = uin
+        variants = [
+            {"type": "node", "data": {"name": name, "uin": uin, "content": text}},
+            {"type": "node", "data": {"name": name, "uin": uin,
+                                      "content": [{"type": "text", "data": {"text": text}}]}},
+            {"type": "node", "data": {"user_id": uid, "nickname": name,
+                                      "content": [{"type": "text", "data": {"text": text}}]}},
+        ]
+        return variants[fmt % len(variants)]
+
+    async def _send_forward(self, event, lines: list[str]) -> bool:
+        if not lines or self.ctx is None:
+            return False
+        try:
+            adapter = self.ctx.adapter_mgr.get_adapter(event.adapter.name)
+            client = adapter.get_client() if adapter is not None else None
+        except Exception:
+            return False
+        if client is None or not hasattr(client, "send_action"):
+            return False
+        platform = str(getattr(getattr(event, "adapter", None), "platform", "") or "").lower()
+        if platform != "qq":
+            return False
+        session = getattr(event, "session", None)
+        is_group = getattr(session, "session_type", "") == "gm"
+        raw_id = getattr(session, "session_id", "")
+        try:
+            target_id = int(raw_id)
+        except (TypeError, ValueError):
+            target_id = raw_id
+        self_id = str(getattr(event, "self_id", "") or "")
+        nick = ""
+        try:
+            nick = str(getattr(event.bot, "nickname", "") or "")
+        except Exception:
+            nick = ""
+        if not nick:
+            nick = "bot"
+        chunks: list[str] = []
+        for line in lines:
+            chunks.extend(self._chunk_text(line, self.forward_node_max_chars))
+        if is_group:
+            plan = [("send_group_forward_msg", "group_id", 0),
+                    ("send_group_forward_msg", "group_id", 1),
+                    ("send_group_forward_msg", "group_id", 2),
+                    ("send_forward_msg", "group_id", 0)]
+        else:
+            plan = [("send_private_forward_msg", "user_id", 0),
+                    ("send_private_forward_msg", "user_id", 1),
+                    ("send_private_forward_msg", "user_id", 2),
+                    ("send_forward_msg", "user_id", 0)]
+        try:
+            import inspect
+            has_timeout = "timeout" in inspect.signature(client.send_action).parameters
+        except Exception:
+            has_timeout = False
+        for action, id_key, fmt in plan:
+            nodes = [self._forward_node(chunk, nick, self_id, fmt) for chunk in chunks]
+            params = {id_key: target_id, "messages": nodes}
+            try:
+                if has_timeout:
+                    response = await client.send_action(action, params, timeout=60)
+                else:
+                    response = await client.send_action(action, params)
+            except Exception:
+                continue
+            if isinstance(response, dict):
+                if response.get("status") == "failed":
+                    continue
+                if response.get("retcode") not in (None, 0):
+                    continue
+            return True
+        return False
+
+    async def _send_list(self, event, sid: str, text: str) -> None:
+        if not text:
+            return
+        if not self.forward_list:
+            await self._reply(sid, text)
+            return
+        if self.forward_threshold > 0 and len(text) < self.forward_threshold:
+            await self._reply(sid, text)
+            return
+        if await self._send_forward(event, text.splitlines()):
+            return
+        await self._reply(sid, text)
+
+    def _register_tool(self) -> None:
+        try:
+            tool_mgr = getattr(self.ctx, "tool_mgr", None) if self.ctx is not None else None
+            if tool_mgr is None:
+                return
+            tool_mgr.register_tool(name=TOOL_NAME, description=TOOL_DESC,
+                                   parameters=TOOL_PARAMS, func=self._tool_manage)
+            self._tool_registered = True
+        except Exception:
+            logger.exception("[输出改写器] 管理工具注册失败")
+
+    def _remove_stale_tool(self) -> None:
+        """工具关闭时清掉可能残留的旧注册（例如旧实例未正常卸载）。"""
+        try:
+            tool_mgr = getattr(self.ctx, "tool_mgr", None) if self.ctx is not None else None
+            if tool_mgr is not None:
+                tool_mgr.unregister_tool(TOOL_NAME)
+        except Exception:
+            logger.debug("[输出改写器] 清理残留工具失败", exc_info=True)
+
+    def _unregister_tool(self) -> None:
+        if not self._tool_registered:
+            return
+        try:
+            tool_mgr = getattr(self.ctx, "tool_mgr", None) if self.ctx is not None else None
+            if tool_mgr is not None:
+                tool_mgr.unregister_tool(TOOL_NAME)
+        except Exception:
+            logger.debug("[输出改写器] 管理工具卸载失败", exc_info=True)
+        self._tool_registered = False
+
+    @on.im_message(priority=Priority.HIGH)
+    async def handle_command(self, event: KiraMessageEvent, *_):
+        if not self.commands_enabled:
+            return
+        if getattr(event, "is_notice", False):
+            return
+        text = self._extract_text(event)
+        if not text:
+            return
+        prefix_used = ""
+        rest_text = ""
+        for prefix in self.command_prefixes:
+            if not prefix:
+                continue
+            if text.lower().startswith(prefix.lower()):
+                rest = text[len(prefix):]
+                if rest and not rest[0].isspace():
+                    continue
+                prefix_used = prefix
+                rest_text = rest
+                break
+        if not prefix_used:
+            return
+        event.discard(force=True)
+        event.stop()
+
+        sid = getattr(getattr(event, "session", None), "sid", "") or ""
+        sender = self._command_sender(event)
+        if not sender:
+            return
+        if not self._command_allowed(sender):
+            await self._reply(sid, self._msg("msg_permission_denied"))
+            return
+
+        rest = rest_text.lstrip()
+        cmd, _, arg = rest.partition(" ")
+        cmd = cmd.lower()
+        if cmd in ("", "help", "?"):
+            await self._reply(sid, self._msg("msg_help", prefix=prefix_used))
+            return
+        if cmd == "list":
+            await self._send_list(event, sid, self._format_rule_list(arg.strip(), 100000))
+            return
+        if cmd == "reset":
+            if arg.strip().lower() != "confirm":
+                await self._reply(sid, self._msg("msg_reset_confirm", prefix=prefix_used))
+                return
+            self._tool_rules = {}
+            self._rebuild_rules()
+            self._save_lists()
+            await self._reply(sid, self._msg("msg_reset_done"))
+            return
+        if cmd in ("add", "del", "delete", "remove"):
+            old, new = _split_rule(arg)
+            if old is None or new is None:
+                await self._reply(sid, self._msg("msg_no_candidate", prefix=prefix_used))
+                return
+            if cmd == "add":
+                result = self._add_item(old, new, to_config=True)
+                await self._reply(sid, self._msg("msg_added") if result == "ok"
+                                  else self._msg("msg_exists"))
+            else:
+                result = self._delete_item(old, new, full=True)
+                if result == "ok":
+                    await self._reply(sid, self._msg("msg_deleted"))
+                else:
+                    await self._reply(sid, self._msg("msg_not_found", old=old, option=new))
+            return
+        await self._reply(sid, self._msg("msg_help", prefix=prefix_used))
+
     # ================= 配置解析 =================
 
     @staticmethod
-    def _parse_rules(raw: Any) -> dict[str, str]:
-        mapping: dict[str, str] = {}
+    def _parse_rules_with_comments(raw: Any) -> tuple[dict[str, list[str]], list[str]]:
+        mapping = OutputRewriterPlugin._parse_rules(raw)
+        comments: list[str] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str):
+                    line = item.strip("\r\n")
+                    if line.lstrip().startswith("#"):
+                        comments.append(line)
+        return mapping, comments
+
+    @staticmethod
+    def _parse_rules(raw: Any) -> dict[str, list[str]]:
+        mapping: dict[str, list[str]] = {}
         if not isinstance(raw, list):
             if raw:
                 logger.warning("[输出改写器] replacements 必须是列表，已忽略当前值")
@@ -861,14 +1462,21 @@ class OutputRewriterPlugin(BasePlugin):
     # ================= 生命周期 =================
 
     async def initialize(self):
+        self._config_path = self._resolve_config_path()
+        self._rebuild_rules()
+        if self.tools_enabled:
+            self._register_tool()
+        else:
+            self._remove_stale_tool()
         logger.info(
-            "[输出改写器] 已加载：%d 条替换规则，过滤=%s（%d 条模板，%s匹配），占位=%s",
-            len(self.rules), "开" if self.filter_enabled else "关",
-            len(self._patterns) + len(self._regexes),
-            "宽松" if self._loose else "严格",
-            self.placeholder_mode,
+            "[输出改写器] 已加载：%d 条替换项（配置 %d / bot %d），过滤=%s，工具=%s，命令=%s",
+            len(self.rules), len(self._config_rules), len(self._tool_rules),
+            "开" if self.filter_enabled else "关",
+            "开" if self.tools_enabled else "关",
+            "开" if self.commands_enabled else "关",
         )
 
     async def terminate(self):
+        self._unregister_tool()
         self._detach_acc()
         logger.info("[输出改写器] 已卸载")

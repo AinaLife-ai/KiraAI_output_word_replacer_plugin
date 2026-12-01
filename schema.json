@@ -11,19 +11,88 @@
         "default": [
             "星月/星师傅"
         ],
-        "hint": "每行一条：原词/替换词。例：星月/星师傅。同一原词写多行＝随机选一个；空格也算内容（` 我认/` 只匹配带空格的「 我认」）；右侧完全留空＝删除，\\s＝空格；改后内容会写进历史。"
+        "hint": "每行一条：原词/候选。例：星月/星师傅。同一原词可写多行＝多个候选；右侧留空＝删除该词；\\s＝空格；空格也算内容。"
+    },
+    "tool_rules": {
+        "name": "bot 添加的规则",
+        "type": "list",
+        "default": [],
+        "hint": "bot 通过工具添加的项，每行 原词/候选；可以手动编辑。与「替换规则」合并生效。"
     },
     "random_per_occurrence": {
         "name": "同一句里随机多个名字",
         "type": "switch",
         "default": true,
-        "hint": "开：一句话里出现多次原词时，每次独立随机（可能同时出现星师傅/星老师）。关：整轮只选一个替换。"
+        "hint": "开：一句话里出现多次原词时，每次独立随机（可能同时出现多个候选）。关：整轮只选一个替换。"
+    },
+    "tools_enabled": {
+        "name": "允许 LLM 工具管理",
+        "type": "switch",
+        "default": false,
+        "hint": "打开后注册 replacer_manage 工具；bot 默认只能改自己添加的项。"
+    },
+    "tool_allowed_users": {
+        "name": "工具白名单",
+        "type": "list",
+        "default": [],
+        "hint": "填 QQ 号，每行一个。空 = 不限制；非空时本轮任一消息来自名单内用户即可用工具。"
+    },
+    "whitelist_natural_full": {
+        "name": "白名单用户在场时全量编辑",
+        "type": "switch",
+        "default": true,
+        "hint": "开：白名单用户在场时，工具调用拥有和命令一样的全量权限（可改配置项）。关：bot 只能改自己添加的项。"
+    },
+    "bot_can_edit_all": {
+        "name": "允许 bot 全量编辑",
+        "type": "switch",
+        "default": false,
+        "hint": "不管白名单，bot 工具都能改配置项。"
+    },
+    "commands_enabled": {
+        "name": "允许命令管理",
+        "type": "switch",
+        "default": false,
+        "hint": "打开后白名单用户可用命令管理规则；命令不会进入 LLM 与记忆。"
+    },
+    "command_allowed_users": {
+        "name": "命令白名单",
+        "type": "list",
+        "default": [],
+        "hint": "填 QQ 号，每行一个。空 = 不限制；非空时只有名单内用户可以执行命令。"
+    },
+    "command_prefixes": {
+        "name": "命令前缀",
+        "type": "list",
+        "default": [
+            "/rep",
+            "/仇恨之书"
+        ],
+        "hint": "每行一个前缀；斜杠不是必须的（例如 rep）。前缀后必须是空白或结尾。"
+    },
+    "forward_list": {
+        "name": "列表用合并转发",
+        "type": "switch",
+        "default": true,
+        "hint": "命令的 list 结果用合并转发发送，避免刷屏；非 QQ 或失败时自动回退普通文本。"
+    },
+    "forward_threshold": {
+        "name": "合并转发阈值（字符）",
+        "type": "integer",
+        "default": 0,
+        "hint": "0 = 总是合并转发；正数 = 列表超过该字符数才转发。"
+    },
+    "forward_node_max_chars": {
+        "name": "单节点最大字符",
+        "type": "integer",
+        "default": 800,
+        "hint": "合并转发里单个节点超过该长度会切成多个节点。"
     },
     "filter_enabled": {
         "name": "过滤无意义回复",
         "type": "switch",
         "default": false,
-        "hint": "打开后，机器人整条回复只有下面这些「废话模板」时就不发出去。"
+        "hint": "打开后，bot整条回复只有下面这些「废话模板」时就不发出去。"
     },
     "filter_patterns": {
         "name": "无意义回复模板",
@@ -73,5 +142,79 @@
         "type": "switch",
         "default": false,
         "hint": "关（默认）：仍输出你配置的标签（若同名根标签存在会被执行，日志会告警）。开：退回 <msg/>。"
+    },
+    "messages": {
+        "name": "命令回复文案",
+        "type": "section",
+        "collapsed": true,
+        "hint": "所有命令回复都可自定义；可用占位符：{old} {option} {count} {prefix}",
+        "fields": {
+            "msg_permission_denied": {
+                "name": "无权限",
+                "type": "string",
+                "default": "你没有权限使用这个命令。",
+                "hint": "命令白名单不通过时发送。"
+            },
+            "msg_added": {
+                "name": "添加成功",
+                "type": "string",
+                "default": "已添加。",
+                "hint": "add 成功后发送。"
+            },
+            "msg_updated": {
+                "name": "修改成功",
+                "type": "string",
+                "default": "已修改。",
+                "hint": "预留。"
+            },
+            "msg_deleted": {
+                "name": "删除成功",
+                "type": "string",
+                "default": "已删除。",
+                "hint": "del 成功后发送。"
+            },
+            "msg_exists": {
+                "name": "已存在",
+                "type": "string",
+                "default": "这条替换已经存在。",
+                "hint": "添加已存在的项时发送。"
+            },
+            "msg_not_found": {
+                "name": "未找到",
+                "type": "string",
+                "default": "没有找到「{old}/{option}」这一项。",
+                "hint": "可用的占位符：{old} {option}"
+            },
+            "msg_no_candidate": {
+                "name": "缺少候选",
+                "type": "string",
+                "default": "请指定候选：{prefix} add 原词/候选",
+                "hint": "add/del 没写候选时发送；可用 {prefix}。"
+            },
+            "msg_reset_confirm": {
+                "name": "reset 确认提示",
+                "type": "string",
+                "default": "这会清空 bot 添加的项；确认请发 {prefix} reset confirm",
+                "hint": "可用 {prefix}。"
+            },
+            "msg_reset_done": {
+                "name": "reset 完成",
+                "type": "string",
+                "default": "bot 添加的项已清空。",
+                "hint": "reset confirm 成功后发送。"
+            },
+            "msg_list_title": {
+                "name": "列表标题",
+                "type": "string",
+                "default": "替换规则（共 {count} 条）",
+                "hint": "可用 {count}。"
+            },
+            "msg_help": {
+                "name": "帮助",
+                "type": "textarea",
+                "default": "用法：\n{prefix} list [关键词]\n{prefix} add 原词/候选        例：星月/星师傅\n{prefix} add 原词/            例：星月/（把该词删掉）\n{prefix} del 原词/候选        例：星月/星师傅\n{prefix} reset confirm\n（/仇恨之书 同样可用）",
+                "hint": "可用 {prefix}；帮助文案里可以保留彩蛋示例。"
+            }
+        }
     }
 }
