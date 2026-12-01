@@ -205,6 +205,10 @@ def main():
             ok = False
             break
     check("关掉开关后每句只用一个", ok, out)
+    out = run(p, "<msg><text>星月甲</text></msg><msg><text>星月乙</text></msg>")
+    check("关掉开关后整轮同一变体", out in (
+        "<msg><text>星师傅甲</text></msg><msg><text>星师傅乙</text></msg>",
+        "<msg><text>星老师甲</text></msg><msg><text>星老师乙</text></msg>"), out)
     p = mk({"replacements": ["a/x", "a/x"]})
     check("完全重复的替换去重", p.rules.get("a") == ["x"], p.rules)
 

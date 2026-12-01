@@ -341,8 +341,7 @@ class OutputRewriterPlugin(BasePlugin):
 
     # ================= 文本改写 =================
 
-    def _replace_segment(self, seg: str, rng: random.Random,
-                        per_occurrence: bool, choices: dict[str, str]) -> str:
+    def _replace_segment(self, seg: str, rng: random.Random, salt: int) -> str:
         """在一个纯文本片段里做单遍替换。
 
         先在**反转义后**的文本上匹配（这样规则里的 ``&``、``<`` 和用户看到的
@@ -358,39 +357,37 @@ class OutputRewriterPlugin(BasePlugin):
             options = self.rules[old]
             if len(options) == 1:
                 return options[0]
-            if per_occurrence:
-                return rng.choice(options)          # 同一句里也可出现不同名字
-            if old not in choices:
-                choices[old] = rng.choice(options)  # 每句只选一个
-            return choices[old]
+            if self.per_occurrence:
+                return rng.choice(options)          # 每次出现独立随机
+            # 每轮只选一个：由 salt + 原词决定，所有块/所有遍数结果一致
+            index = (zlib.crc32(old.encode("utf-8", "surrogatepass")) ^ salt) % len(options)
+            return options[index]
 
         new = self._rule_pattern.sub(_sub, decoded)
         if new == decoded:
             return seg
         return xml_escape(new)
 
-    def _rewrite_plain(self, text: str, rng: random.Random,
-                       per_occurrence: bool, choices: dict[str, str]) -> str:
+    def _rewrite_plain(self, text: str, rng: random.Random, salt: int) -> str:
         """纯文本片段内做单遍替换；代码围栏内保持原样。"""
         if not self._rule_pattern or not text:
             return text
         if "```" not in text:
-            return self._replace_segment(text, rng, per_occurrence, choices)
+            return self._replace_segment(text, rng, salt)
         parts = text.split("```")
         for i in range(0, len(parts), 2):
-            parts[i] = self._replace_segment(parts[i], rng, per_occurrence, choices)
+            parts[i] = self._replace_segment(parts[i], rng, salt)
         return "```".join(parts)
 
-    def _rewrite_fragment(self, text: str, rng: random.Random) -> str:
+    def _rewrite_fragment(self, text: str, rng: random.Random, salt: int) -> str:
         """对一个片段做标签栈感知的替换（标签名/属性/功能标签值不动）。"""
-        choices: dict[str, str] = {}
         out: list[str] = []
         stack: list[str] = []
         pos = 0
         for start, end in _iter_tag_spans(text):
             chunk = text[pos:start]
             if chunk and (not stack or stack[-1] == "text"):
-                out.append(self._rewrite_plain(chunk, rng, self.per_occurrence, choices))
+                out.append(self._rewrite_plain(chunk, rng, salt))
             else:
                 out.append(chunk)
 
@@ -418,7 +415,7 @@ class OutputRewriterPlugin(BasePlugin):
 
         tail = text[pos:]
         if tail and (not stack or stack[-1] == "text"):
-            out.append(self._rewrite_plain(tail, rng, self.per_occurrence, choices))
+            out.append(self._rewrite_plain(tail, rng, salt))
         else:
             out.append(tail)
         return "".join(out)
@@ -431,20 +428,22 @@ class OutputRewriterPlugin(BasePlugin):
         """
         if not self._rule_pattern or not xml_text:
             return xml_text
-        # 没有「同一原词多替换」时不需要逐块播种：走整段快路径（零额外开销）
+        # 没有「同一原词多替换」时不需要随机：整段快路径（零额外开销）
         if not self._has_multi:
-            return self._rewrite_fragment(xml_text, random.Random(0))
-        # 非 acc 路径：整段用一个随机源即可（逐次随机），不必切块
-        if seed is None:
-            return self._rewrite_fragment(xml_text, random.Random())
+            return self._rewrite_fragment(xml_text, random.Random(0), 0)
 
-        salt = seed
+        salt = seed if seed is not None else random.getrandbits(32)
+        # 非 acc 路径：整段一个随机源即可；acc 需要按 <msg> 块播种，
+        # 保证抢发段 / 台账 / 最终正文三遍得到完全相同的结果
+        if seed is None:
+            return self._rewrite_fragment(xml_text, random.Random(salt), salt)
+
         out: list[str] = []
         for _is_msg, piece in self._split_msg_blocks(xml_text, keep_gaps=True):
             if not piece:
                 continue
             mix = (zlib.crc32(piece.encode("utf-8", "surrogatepass")) ^ (salt & 0xFFFFFFFF)) & 0xFFFFFFFF
-            out.append(self._rewrite_fragment(piece, random.Random(mix)))
+            out.append(self._rewrite_fragment(piece, random.Random(mix), salt))
         return "".join(out)
 
     # ================= 过滤器 =================
