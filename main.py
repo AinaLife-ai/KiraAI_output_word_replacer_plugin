@@ -444,16 +444,17 @@ class OutputRewriterPlugin(BasePlugin):
 
     @staticmethod
     def _block_is_empty(block: str) -> bool:
-        """``<msg>`` 里是否已经没有任何框架会发送的内容。
+        """``<msg>`` 是否「有 text 子元素、但全被替换成空」——这种块会发空气泡。
 
-        框架只读 msg 直接子元素的**直接文本**；``<text></text>`` 会产出
-        ``Text("")``（照样发送），所以这里要把它当作"空"处理并整块删除。
+        注意：``<msg/>`` / ``<msg></msg>`` 本身就不产出消息（框架解析为 0 条），
+        属于模型自己写的合法沉默，**不能删**；只有带 ``<text>`` 且内容为空的块
+        才需要整块丢弃（否则 ``Text("")`` 照样会被发出去）。
         """
         try:
             root = ET.fromstring(block)
         except Exception:
             return False
-        if root.tag != "msg":
+        if root.tag != "msg" or not len(root):
             return False
         for child in root:
             if child.tag != "text":
@@ -492,6 +493,10 @@ class OutputRewriterPlugin(BasePlugin):
         segments = self._split_msg_blocks(text)
         msg_blocks = [piece for is_msg, piece in segments if is_msg]
         if not msg_blocks:
+            # 整段裸文本（模型忘了写 <msg>）：整条命中时同样要拦。
+            # 带 root 标签的散段不会命中（_visible 会带上标签里的值），不会被误删。
+            if use_placeholder and self._matches_normalized(self._normalize(text)):
+                return self._resolve_placeholder()
             return text
 
         # 1) 整条回复（所有 <msg> 的可见文本拼起来）命中
@@ -604,7 +609,11 @@ class OutputRewriterPlugin(BasePlugin):
         if new == raw:
             return
         if not self._is_parseable(new):
-            logger.warning("[输出改写器] 改写结果不可解析，已回滚原文")
+            if self._is_parseable(raw):
+                logger.warning("[输出改写器] 改写结果不可解析，已回滚原文")
+            else:
+                # 原文本身就解析不了（模型写了裸 < 之类）：回滚即可，不当作本插件的错误
+                logger.debug("[输出改写器] 原文不可解析，跳过本轮改写")
             return
 
         resp.text_response = new

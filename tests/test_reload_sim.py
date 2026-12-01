@@ -19,9 +19,10 @@ import tempfile
 os.chdir(tempfile.mkdtemp(prefix="owr_reload_"))
 os.makedirs(os.path.join(os.getcwd(), "data"), exist_ok=True)
 
-FRAMEWORK = os.environ.get("KIRA_FRAMEWORK", "/var/minis/shared/kira340")
+FRAMEWORK = os.environ.get("KIRA_FRAMEWORK", "")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, FRAMEWORK)
+if FRAMEWORK and os.path.isdir(FRAMEWORK):
+    sys.path.insert(0, FRAMEWORK)
 sys.path.insert(0, REPO)
 
 from core.plugin import registry  # noqa: E402

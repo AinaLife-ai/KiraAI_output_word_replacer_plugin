@@ -246,12 +246,19 @@ def main():
     check("空块删除后解析为 0 条", len(chains_of(out)) == 0)
     p = mk({"replacements": ["不会命中/x"]})
     check("模型自己的 <msg/> 不被误删", run(p, "<msg/>") == "<msg/>")
+    p = mk({"replacements": ["星月/星师傅"]})
+    check("有替换时 <msg/> 也保留",
+          run(p, "<msg/><msg><text>星月</text></msg>") == "<msg/><msg><text>星师傅</text></msg>",
+          run(p, "<msg/><msg><text>星月</text></msg>"))
 
     print("[10] 零配置不侵入")
     p = mk()
     check("无规则+过滤关：原样返回", run(p, "<msg/>") == "<msg/>")
     p = mk({"replacements": ["不存在/x"]})
     check("有规则但未命中：原样返回", run(p, "<msg><text>abc</text></msg>") == "<msg><text>abc</text></msg>")
+
+    p = mk({"enabled": False, "replacements": ["星月/星师傅"], "filter_enabled": True})
+    check("总开关关闭时不改写", run(p, "<msg><text>星月</text></msg>") == "<msg><text>星月</text></msg>")
 
     print("[11] acc 台账不变量")
     p = mk({"replacements": ["星月/星师傅"], "filter_enabled": True})
@@ -267,6 +274,9 @@ def main():
     cut = en.index(" yet ") + 5
     two = f"<msg><text>{en[:cut]}</text></msg><msg><text>{en[cut:]}</text></msg>"
     check("跨两条 msg 拼接也能命中", run(p, two) == "<retry/>", run(p, two))
+    check("裸文本（没有 <msg>）也能被过滤", run(p, en) == "<retry/>", run(p, en))
+    check("裸文本正常聊天不误伤", run(p, "今天天气不错") == "今天天气不错")
+    check("root 标签 + 裸文本不误删", run(p, "<ignore>none</ignore>") == "<ignore>none</ignore>")
     p2 = mk({"enabled": True})
     from core.provider import LLMResponse
     resp = LLMResponse(text_response=f"<msg><text>{en}</text></msg>", status="error")
