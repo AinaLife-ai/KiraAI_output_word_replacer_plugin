@@ -43,7 +43,7 @@ WebUI 里是列表，每行一条：
 ```
 
 - 分隔符：`/`、`=>`、`→` 任选；
-- 右侧留空 = **删掉**原词；
+- 右侧留空 = **删掉**原词；想替换成**空格**写 `\s`（行尾空白会被忽略，不能直接留空格）；
 - 原词本身含 `/` 时用 `\/` 转义（如 `a\/b/c`）；
 - `#` 开头的行是注释。
 
@@ -193,7 +193,7 @@ re:The prompt could not be submitted\..*
 ## 6. 测试
 
 ```bash
-PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py    # 功能与结构（87 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py    # 功能与结构（89 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_lifecycle.py   # 生命周期/acc/幂等（20 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 热重载残留模拟（3 条）
 ```
@@ -219,7 +219,7 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 热重载残留
 - **替换范围收紧**：只改 `<text>` 与裸文本，标签名/属性/功能标签值/`<reasoning>`/代码围栏一律不动。
 - **结构保护**：部分命中整块删除（`<msg>` 数与链数同步），替换后空块自动清理，输出必过 `ET` 自检，失败回滚原文。
 - **提速器协同**：包装 `emit` + 同步 `_accel_early_sent_segments`，抢发段不会被重复投递。
-- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 110 项断言的三套自检。
+- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 112 项断言的三套自检。
 - **占位降级链可配置**：`备选标签名` 不再硬编码，两级都撞根级标签时默认不自动退回 `<msg/>`（新开关，默认关）。
 - **裸文本过滤**：模型忘写 `<msg>` 时整段裸文本也能命中（正常裸文本不受影响）。
 - **性能/热重载**（同一 PR 的加固）：标签扫描改线性（200KB 退化输入 23s → 1ms）；过滤路径每块只归一化一次；

@@ -116,6 +116,12 @@ def main():
     print("[2] 替换机制")
     p = mk({"replacements": ["星月/星师傅", "星师傅/老师"]})
     check("单遍：不链式连改", run(p, "<msg><text>星月来了</text></msg>") == "<msg><text>星师傅来了</text></msg>")
+    p = mk({"replacements": ["星月/\\s"]})
+    check("\\s 替换成空格", p.rules.get("星月") == " " and
+          run(p, "<msg><text>星月来了</text></msg>") == "<msg><text> 来了</text></msg>")
+    p = mk({"replacements": ["星月/"]})
+    check("右侧留空＝删除", p.rules.get("星月") == "" and
+          run(p, "<msg><text>星月来了</text></msg>") == "<msg><text>来了</text></msg>")
     p = mk({"replacements": ["星师傅/老师", "星月/星师傅"]})
     check("单遍：顺序无关", run(p, "<msg><text>星月</text></msg>") == "<msg><text>星师傅</text></msg>")
     p = mk({"replacements": ["a/\\1"]})

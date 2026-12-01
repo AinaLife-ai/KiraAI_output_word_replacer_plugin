@@ -93,15 +93,21 @@ _TAG_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 def _unescape_rule(text: str) -> str:
-    """解析规则里的转义：``\\/`` → ``/``、``\\\\`` → ``\\``。"""
+    """解析规则里的转义：``\\/`` → ``/``、``\\\\`` → ``\\``、``\\s`` → 空格。"""
     out = []
     i = 0
     while i < len(text):
         ch = text[i]
-        if ch == "\\" and i + 1 < len(text) and text[i + 1] in "/\\":
-            out.append(text[i + 1])
-            i += 2
-            continue
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt in "/\\":
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == "s":
+                out.append(" ")
+                i += 2
+                continue
         out.append(ch)
         i += 1
     return "".join(out)
