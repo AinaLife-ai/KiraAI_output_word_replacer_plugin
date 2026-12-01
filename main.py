@@ -34,7 +34,7 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from core.chat.message_utils import KiraMessageBatchEvent
-from core.plugin import BasePlugin, Priority, logger, on
+from core.plugin import BasePlugin, EventType, Priority, logger, on
 from core.provider import LLMResponse
 
 PLUGIN_ID = "output_word_replacer"
@@ -107,6 +107,7 @@ def _unescape_rule(text: str) -> str:
     return "".join(out)
 
 
+MAX_OUTPUT_CHARS = 256 * 1024
 MAX_RULES = 500
 MAX_FILTERS = 200
 MAX_REGEX_LEN = 500
@@ -131,6 +132,44 @@ def _split_rule(line: str) -> tuple[str | None, str | None]:
             return _unescape_rule(line[:i].strip()), _unescape_rule(line[i + 1:].strip())
         i += 1
     return None, None
+
+
+def _drop_stale_hooks() -> None:
+    """热重载护栏：清掉上一次导入本模块时留下的钩子登记。
+
+    KiraAI 3.4.0 的 reload 路径（prepare_plugin_reload → terminate）只把
+    EventHandler 从 event_handler_reg 里摘掉，**不会**清
+    ``registry._plugin_components[plugin_id].hooks``；模块重新导入时装饰器
+    又追加一份，于是每热更一次，同一个钩子就多执行一次（实测 2→4→6）。
+
+    这里只清理「本插件 id 下、handler.__module__ 等于本模块」的条目，
+    不碰别的插件；任何异常都静默跳过，最坏情况退回框架原行为。
+    """
+    module_name = __name__
+    try:
+        from core.plugin import registry
+        comp = registry._plugin_components.get(PLUGIN_ID)
+        if comp is not None and comp.hooks:
+            comp.hooks[:] = [
+                h for h in comp.hooks
+                if getattr(h.handler, "__module__", "") != module_name
+            ]
+    except Exception:
+        logger.debug("[输出改写器] 组件钩子清理跳过", exc_info=True)
+
+    try:
+        from core.plugin.handlers import event_handler_reg
+        for event_type in EventType:
+            registered = event_handler_reg.get_handlers(event_type)
+            stale = [h for h in registered
+                     if getattr(h.handler, "__module__", "") == module_name]
+            for hook in stale:
+                event_handler_reg.del_handler(hook)
+    except Exception:
+        logger.debug("[输出改写器] 事件钩子清理跳过", exc_info=True)
+
+
+_drop_stale_hooks()
 
 
 class OutputRewriterPlugin(BasePlugin):
@@ -258,9 +297,11 @@ class OutputRewriterPlugin(BasePlugin):
         return text.strip("。．.!！?？,，、;；:：…~～ ")
 
     def _matches_canned(self, text: str) -> bool:
-        if not text:
+        return self._matches_normalized(self._normalize(text))
+
+    def _matches_normalized(self, probe: str) -> bool:
+        if not probe:
             return False
-        probe = self._normalize(text)
         if probe in self._patterns:
             return True
         if len(probe) > MAX_REGEX_TEXT:
@@ -448,10 +489,12 @@ class OutputRewriterPlugin(BasePlugin):
             return text
 
         # 1) 整条回复（所有 <msg> 的可见文本拼起来）命中
-        # 两条 msg 可能是同一句话被模型拆开的：空格拼接与直接拼接都试一次
-        joined_space = " ".join(self._visible(piece) for piece in msg_blocks)
-        joined_raw = "".join(self._visible(piece) for piece in msg_blocks)
-        if self._matches_canned(joined_space) or self._matches_canned(joined_raw):
+        # 两条 msg 可能是同一句话被模型拆开的：空格拼接与直接拼接都试一次。
+        # 每块只归一化一次，后面逐块判定直接复用（1000 条消息时省 2/3 开销）。
+        probes = {i: self._normalize(piece) for i, (is_msg, piece) in enumerate(segments) if is_msg}
+        joined_space = " ".join(probes.values())
+        joined_raw = "".join(probes.values())
+        if self._matches_normalized(joined_space) or self._matches_normalized(joined_raw):
             others = "".join(piece for is_msg, piece in segments if not is_msg)
             # 同时存在 root 标签时不再追加占位：两个裸块会让 xml 修复器把
             # 整段当"末尾散段"包进 <msg>，root 级标签会被降级（父级不符而失效）。
@@ -463,8 +506,8 @@ class OutputRewriterPlugin(BasePlugin):
         kept: list[str] = []
         removed = 0
         remaining = 0
-        for is_msg, piece in segments:
-            if is_msg and self._matches_canned(self._visible(piece)):
+        for i, (is_msg, piece) in enumerate(segments):
+            if is_msg and self._matches_normalized(probes.get(i, "")):
                 removed += 1
                 continue
             if is_msg:
@@ -498,6 +541,10 @@ class OutputRewriterPlugin(BasePlugin):
             return False
 
     def _transform(self, raw: str, *, allow_filter: bool = True, use_placeholder: bool = True) -> str:
+        # 超大输出直接放弃改写：宁可这一轮不替换，也不让事件循环长时间被占住。
+        if len(raw) > MAX_OUTPUT_CHARS:
+            logger.warning("[输出改写器] 输出过大（%d 字符），跳过本轮改写", len(raw))
+            return raw
         # ★ 先过滤、后替换：过滤必须对着模型的原文判定。
         #   否则一条「回答→答复」的替换规则会把罐头话术改掉，滤网永远不命中。
         text = raw

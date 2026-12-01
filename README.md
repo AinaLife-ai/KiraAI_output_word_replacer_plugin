@@ -150,6 +150,9 @@ re:The prompt could not be submitted\..*
 - **正则上限**：`re:` 模板最长 500 字符，且只在归一化文本不超过 8000 字符时运行（防灾难性回溯卡住事件循环）；超限直接跳过。
 - **标签名白名单**：自定义占位标签只接受 `[A-Za-z_][A-Za-z0-9_-]*`，不会拼出畸形 XML；撞根级标签自动降级。
 - **异常隔离**：主流程、acc 协同、台账同步各自 try/except，任何一步异常都退回原实现/原文。
+- **超大输出跳过**：单轮输出超过 256KB 时直接放弃改写（只记长度），不让事件循环被长文本占住。
+- **热重载去重**：KiraAI 3.4.0 的 reload 不会清 `registry._plugin_components[].hooks`，
+  插件在导入时只清理"本模块上次留下的"钩子登记，保证反复热更后每个钩子仍只执行一次。
 
 ## 5. 常见问题
 
@@ -178,11 +181,13 @@ re:The prompt could not be submitted\..*
 ## 6. 测试
 
 ```bash
-PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py    # 功能与结构（75 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_lifecycle.py   # 生命周期/acc/幂等（17 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 热重载残留模拟（3 条）
 ```
 
 覆盖：规则解析、单遍语义、文本节点隔离、三条模板 × 变形、整条/部分/全量、三种占位、
-`<msg>` 数与链数一致、`message_id` 顺序、acc 台账锚定、幂等性。
+`<msg>` 数与链数一致、`message_id` 顺序、acc 台账锚定、幂等性、热重载钩子去重、退化输入耗时。
 
 ---
 
@@ -202,7 +207,9 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py
 - **替换范围收紧**：只改 `<text>` 与裸文本，标签名/属性/功能标签值/`<reasoning>`/代码围栏一律不动。
 - **结构保护**：部分命中整块删除（`<msg>` 数与链数同步），替换后空块自动清理，输出必过 `ET` 自检，失败回滚原文。
 - **提速器协同**：包装 `emit` + 同步 `_accel_early_sent_segments`，抢发段不会被重复投递。
-- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 75 项断言的自检套件。
+- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 95 项断言的三套自检。
+- **性能/热重载**（同一 PR 的加固）：标签扫描改线性（200KB 退化输入 23s → 1ms）；过滤路径每块只归一化一次；
+  超大输出（>256KB）直接跳过；导入时清理上次残留的钩子登记，热更/改配置后钩子数稳定为 1+1。
 
 ### 1.0.0
 
