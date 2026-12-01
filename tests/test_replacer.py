@@ -139,6 +139,14 @@ def main():
     check("替换词内部空格保留", p.rules == {"星月": "星 师 傅"}, p.rules)
     p = mk({"replacements": ["  # 注释/忽略"]})
     check("前导空白的注释行被跳过", p.rules == {}, p.rules)
+    p = mk({"replacements": [" /_"]})
+    check("原词可以只有空白（把空格换成下划线）", p.rules == {" ": "_"} and
+          run(p, "<msg><text>a b c</text></msg>") == "<msg><text>a_b_c</text></msg>")
+    p = mk({"replacements": ["   /_"]})
+    check("多空格原词按连续空白匹配", p.rules == {"   ": "_"} and
+          run(p, "<msg><text>a   b</text></msg>") == "<msg><text>a_b</text></msg>")
+    p = mk({"replacements": ["星月/星师傅\r\n"]})
+    check("行尾换行符被去掉", p.rules == {"星月": "星师傅"}, p.rules)
     p = mk({"replacements": ["星师傅/老师", "星月/星师傅"]})
     check("单遍：顺序无关", run(p, "<msg><text>星月</text></msg>") == "<msg><text>星师傅</text></msg>")
     p = mk({"replacements": ["a/\\1"]})
