@@ -1,0 +1,295 @@
+"""输出改写器 —— 自检套件
+
+用法（需要 KiraAI 框架在 PYTHONPATH 里）：
+
+    PYTHONPATH=/path/to/KiraAI:. python3 tests/test_replacer.py
+
+核心不变量：
+  1. 只有文本节点被改写（标签、属性、代码围栏不动）；
+  2. 替换是单遍的（A→B、B→C 不会链式连改），替换值按纯文本转义；
+  3. 过滤只认「整条/整块完全相等」，严格模式不放过大小写与标点差异；
+  4. 输出永远可解析；<msg> 数与解析出的链数永远一致（message_id 不错位）；
+  5. 过滤后历史里写占位符（默认 <retry/>），不会发出去；
+  6. acc 抢发台账与最终文本保持同一形态（不会重复投递）。
+"""
+
+import asyncio
+import html
+import os
+import re
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+# 框架日志会往 cwd/data 里写文件，测试时切到临时目录，避免污染仓库
+os.chdir(tempfile.mkdtemp(prefix="owr_test_"))
+os.makedirs(os.path.join(os.getcwd(), "data"), exist_ok=True)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import main as owr  # noqa: E402
+from core.chat.message_elements import Text  # noqa: E402
+from core.tag import BaseTag, TagSet  # noqa: E402
+from core.workflow.src.im.message_delivery import MessageDeliveryService  # noqa: E402
+
+PASS = 0
+FAIL = 0
+FAILED = []
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+    else:
+        FAIL += 1
+        FAILED.append(name)
+        print(f"  ✗ {name}" + (f"  {detail}" if detail else ""))
+
+
+def mk(cfg=None):
+    base = {"enabled": True}
+    if cfg:
+        base.update(cfg)
+    return owr.OutputRewriterPlugin(None, base)
+
+
+def run(plugin, text, tool_calls=None):
+    from core.provider import LLMResponse
+
+    resp = LLMResponse(text_response=text, tool_calls=tool_calls or [])
+    asyncio.run(plugin.rewrite_response(None, resp))
+    return resp.text_response
+
+
+def parseable(text):
+    try:
+        ET.fromstring(f"<root>{text}</root>")
+        return True
+    except Exception:
+        return False
+
+
+class TextTag(BaseTag):
+    name = "text"
+    description = ""
+    parent = "msg"
+
+    async def handle(self, value, **kwargs):
+        return Text(value)
+
+
+def tag_set():
+    ts = TagSet()
+    ts.register(TextTag())
+    return ts
+
+
+def chains_of(text):
+    return asyncio.run(MessageDeliveryService.parse_xml(text.strip(), tag_set()))
+
+
+def norm(text):
+    """与 acc early_sent._norm_seg 同口径：去标签、反转义、去空白。"""
+    text = re.sub(r"<[^>]*>", "", text or "")
+    text = html.unescape(text)
+    return re.sub(r"\s+", "", text)
+
+
+def main():
+    print("[1] 规则解析")
+    p = mk({"replacements": ["星月/星师傅", "a=>b", "c→d", "x\\/y/z", "删掉/", "# 注释/忽略"]})
+    check("斜杠分隔", p.rules.get("星月") == "星师傅")
+    check("=> 分隔", p.rules.get("a") == "b")
+    check("→ 分隔", p.rules.get("c") == "d")
+    check("转义斜杠", p.rules.get("x/y") == "z")
+    check("右侧为空=删除", p.rules.get("删掉") == "")
+    check("注释跳过", "# 注释" not in p.rules)
+    p2 = mk({"replacements": ["a/1", "a/2"]})
+    check("重复原词保留第一条", p2.rules.get("a") == "1")
+    p3 = mk({"replacements": "星月/星师傅"})
+    check("非列表配置不崩", p3.rules == {})
+    p4 = mk({"replacements": ["没有分隔符"]})
+    check("缺少分隔符被跳过", p4.rules == {})
+
+    print("[2] 替换机制")
+    p = mk({"replacements": ["星月/星师傅", "星师傅/老师"]})
+    check("单遍：不链式连改", run(p, "<msg><text>星月来了</text></msg>") == "<msg><text>星师傅来了</text></msg>")
+    p = mk({"replacements": ["星师傅/老师", "星月/星师傅"]})
+    check("单遍：顺序无关", run(p, "<msg><text>星月</text></msg>") == "<msg><text>星师傅</text></msg>")
+    p = mk({"replacements": ["a/\\1"]})
+    out = run(p, "<msg><text>a</text></msg>")
+    check("模板注入不再是异常", "\\1" in out, out)
+    p = mk({"replacements": ["x/<b>&"]})
+    out = run(p, "<msg><text>x</text></msg>")
+    check("替换值被转义", "&lt;b&gt;&amp;" in out, out)
+    check("替换后仍可解析", parseable(out))
+    p = mk({"replacements": ["星月/星师傅"]})
+    out = run(p, '<msg><text>星月</text><img path="星月.png"/></msg>')
+    check("属性不被改写", 'path="星月.png"' in out, out)
+    check("文本被改写", "<text>星师傅</text>" in out)
+    p = mk({"replacements": ["text/txt", "msg/message"]})
+    out = run(p, "<msg><text>hello</text></msg>")
+    check("标签名不被改写", out.startswith("<msg><text>"), out)
+    p = mk({"replacements": ["星月/星师傅"]})
+    out = run(p, "<msg><text>```\n星月\n``` 星月</text></msg>")
+    check("代码围栏不替换", "```\n星月\n```" in out and "星师傅</text>" in out, out)
+    p = mk({"replacements": ["AB/X", "A/Y"]})
+    check("长词优先", run(p, "<msg><text>AB</text></msg>") == "<msg><text>X</text></msg>")
+
+    p = mk({"replacements": ["星月/星师傅"]})
+    check("功能标签的值不被改写", run(p, "<ignore>星月</ignore><msg><text>星月</text></msg>")
+          == "<ignore>星月</ignore><msg><text>星师傅</text></msg>")
+    check("reasoning 块不被改写", run(p, "<reasoning>星月</reasoning><msg><text>星月</text></msg>")
+          == "<reasoning>星月</reasoning><msg><text>星师傅</text></msg>")
+    check("裸文本被改写", run(p, "星月") == "星师傅")
+
+    p = mk({"replacements": ["amp/X", "&/and"]})
+    out = run(p, "<msg><text>A &amp; B</text></msg>")
+    check("实体里的 amp 不被当成正文", out == "<msg><text>A and B</text></msg>", out)
+    p = mk({"replacements": ["a&b/OK"]})
+    check("规则可匹配反转义后的 &", run(p, "<msg><text>a&amp;b</text></msg>") == "<msg><text>OK</text></msg>")
+
+    print("[3] 过滤匹配（严格）")
+    p = mk({"filter_enabled": True})
+    en = owr.DEFAULT_FILTER_PATTERNS[0]
+    zh = owr.DEFAULT_FILTER_PATTERNS[1]
+    gg = owr.DEFAULT_FILTER_PATTERNS[2]
+    check("英文罐头命中", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
+    check("中文罐头命中", run(p, f"<msg><text>{zh}</text></msg>") == "<retry/>")
+    check("Google 罐头命中", run(p, f"<msg><text>{gg}</text></msg>") == "<retry/>")
+    check("大小写不同 → 严格不命中", run(p, f"<msg><text>{en.upper()}</text></msg>").startswith("<msg>"))
+    check("多一个感叹号 → 不命中", run(p, f"<msg><text>{en}!</text></msg>").startswith("<msg>"))
+    check("中文缺句号 → 不命中", run(p, f"<msg><text>{zh[:-1]}</text></msg>").startswith("<msg>"))
+    check("正常聊天不误伤", run(p, "<msg><text>今天天气不错</text></msg>") == "<msg><text>今天天气不错</text></msg>")
+    check("只命中一半不误伤", run(p, f"<msg><text>前缀 {en}</text></msg>").startswith("<msg>"))
+
+    print("[4] 过滤匹配（宽松，需显式开启）")
+    p = mk({"filter_enabled": True, "filter_match": "宽松（忽略大小写/引号/空白/链接）"})
+    check("宽松：大写命中", run(p, f"<msg><text>{en.upper()}</text></msg>") == "<retry/>")
+    check("宽松：多标点命中", run(p, f"<msg><text>{en}!</text></msg>") == "<retry/>")
+    check("宽松：缺句号命中", run(p, f"<msg><text>{zh[:-1]}</text></msg>") == "<retry/>")
+    gg_plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", gg)
+    check("宽松：链接被抹平后命中", run(p, f"<msg><text>{gg_plain}</text></msg>") == "<retry/>")
+    check("宽松：正常聊天仍不误伤", run(p, "<msg><text>今天天气不错</text></msg>") == "<msg><text>今天天气不错</text></msg>")
+
+    print("[5] 正则模板")
+    p = mk({"filter_enabled": True, "filter_patterns": ["re:The prompt could not be submitted\\..*"]})
+    check("re: 整句匹配", run(p, "<msg><text>The prompt could not be submitted. anything</text></msg>") == "<retry/>")
+    check("re: 不匹配他句", run(p, "<msg><text>The prompt was fine.</text></msg>") != "<retry/>")
+
+    print("[5.5] 过滤与替换的先后")
+    p = mk({"filter_enabled": True, "replacements": ["回答/答复"]})
+    zh = owr.DEFAULT_FILTER_PATTERNS[1]
+    check("替换规则不会破坏过滤判定", run(p, f"<msg><text>{zh}</text></msg>") == "<retry/>")
+
+    print("[6] 占位符")
+    p = mk({"filter_enabled": True})
+    check("默认占位 = <retry/>", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "<my_tag>"})
+    check("自定义标签（自动去尖括号）", run(p, f"<msg><text>{en}</text></msg>") == "<my_tag/>")
+    p = mk({"filter_enabled": True, "filter_placeholder": "<msg/> 沉默占位"})
+    check("<msg/> 模式", run(p, f"<msg><text>{en}</text></msg>") == "<msg/>")
+    p = mk({"filter_enabled": True, "filter_placeholder": "空内容"})
+    check("空内容模式", run(p, f"<msg><text>{en}</text></msg>") == "")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry"})
+    p._root_tags = {"retry"}
+    check("撞根级标签 → owr_retry", run(p, f"<msg><text>{en}</text></msg>") == "<owr_retry/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry"})
+    p._root_tags = {"retry", "owr_retry"}
+    check("两级都撞 → <msg/>", run(p, f"<msg><text>{en}</text></msg>") == "<msg/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "bad name!"})
+    check("非法名字 → retry", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
+
+    print("[7] 结构 / id 对齐")
+    p = mk({"filter_enabled": True})
+    text = f"<msg><text>{en}</text></msg><msg><text>正常回复</text></msg>"
+    out = run(p, text)
+    check("部分命中：只删垃圾块", out == "<msg><text>正常回复</text></msg>", out)
+    check("部分命中：仍可解析", parseable(out))
+    check("部分命中：<msg> 数 == 链数", len(out.split("<msg")) - 1 == len(chains_of(out)))
+    out2 = run(p, f"<msg><text>{en}</text></msg><msg><text>{zh}</text></msg>")
+    check("全量命中：单占位", out2 == "<retry/>", out2)
+    nt = '<ignore>none</ignore><msg><text>' + en + "</text></msg>"
+    out3 = run(p, nt)
+    check("根标签被保留", out3.startswith("<ignore>none</ignore>"), out3)
+    check("root 标签存在时不追加占位（避免被修复器降级）", out3 == "<ignore>none</ignore>", out3)
+
+    # 真实 add_message_ids：一条一条贴，数量对齐时 id 顺序必须正确
+    out = run(p, f"<msg><text>{en}</text></msg><msg><text>甲</text></msg><msg><text>乙</text></msg>")
+    actions = chains_of(out)
+    results = []
+    from core.chat.message_utils import KiraIMSentResult
+    for i, _ in enumerate(actions):
+        results.append(KiraIMSentResult(ok=True, message_id=f"id{i}"))
+    raw = MessageDeliveryService.add_message_ids(out, results)
+    check("id 数量对齐", raw.count("<msg") == len(actions), raw)
+    check("id 顺序正确", raw.index('id0') < raw.index('id1'), raw)
+
+    print("[8] tool_calls 中间步")
+    p = mk({"replacements": ["星月/星师傅"], "filter_enabled": True})
+    out = run(p, f"<msg><text>星月 {en}</text></msg>", tool_calls=[{"id": "t"}])
+    check("中间步只换词不吞消息", "星师傅" in out and out.startswith("<msg>"), out)
+
+    print("[9] 空块清理")
+    p = mk({"replacements": ["全部删掉/"]})
+    out = run(p, "<msg><text>全部删掉</text></msg>")
+    check("替换后空块被删除（不发空气泡）", out == "", out)
+    check("空块删除后解析为 0 条", len(chains_of(out)) == 0)
+    p = mk({"replacements": ["不会命中/x"]})
+    check("模型自己的 <msg/> 不被误删", run(p, "<msg/>") == "<msg/>")
+
+    print("[10] 零配置不侵入")
+    p = mk()
+    check("无规则+过滤关：原样返回", run(p, "<msg/>") == "<msg/>")
+    p = mk({"replacements": ["不存在/x"]})
+    check("有规则但未命中：原样返回", run(p, "<msg><text>abc</text></msg>") == "<msg><text>abc</text></msg>")
+
+    print("[11] acc 台账不变量")
+    p = mk({"replacements": ["星月/星师傅"], "filter_enabled": True})
+    full = run(p, f"<msg><text>星月你好</text></msg><msg><text>{en}</text></msg>")
+    segs = [p._transform("<msg><text>星月你好</text></msg>", use_placeholder=False),
+            p._transform(f"<msg><text>{en}</text></msg>", use_placeholder=False)]
+    check("被过滤的段变成空", segs[1] == "")
+    check("保留段的文本能在最终文本里锚定", norm(segs[0]) and norm(segs[0]) in norm(full), f"{segs} / {full}")
+
+    print("[12] 额外边界")
+    p = mk({"filter_enabled": True})
+    check("占位符不产生消息", len(chains_of("<retry/>")) == 0)
+    cut = en.index(" yet ") + 5
+    two = f"<msg><text>{en[:cut]}</text></msg><msg><text>{en[cut:]}</text></msg>"
+    check("跨两条 msg 拼接也能命中", run(p, two) == "<retry/>", run(p, two))
+    p2 = mk({"enabled": True})
+    from core.provider import LLMResponse
+    resp = LLMResponse(text_response=f"<msg><text>{en}</text></msg>", status="error")
+    asyncio.run(p2.rewrite_response(None, resp))
+    check("status=error 不处理", resp.text_response.startswith("<msg>"))
+    p3 = mk({"replacements": ["星月/星师傅"]})
+    resp = LLMResponse(text_response="<msg><text>星月</text></msg>", reasoning_content="星月")
+    asyncio.run(p3.rewrite_response(None, resp))
+    check("reasoning_content 不被改写", resp.reasoning_content == "星月")
+    p4 = mk({"filter_enabled": True, "filter_placeholder": "空内容"})
+    out = run(p4, '<ignore>none</ignore><msg><text>' + en + "</text></msg>")
+    check("空内容模式仍保留根标签", out == "<ignore>none</ignore>", out)
+    p5 = mk({"replacements": ["&/&amp;"]})
+    out = run(p5, "<msg><text>&</text></msg>")
+    check("替换值再次转义后仍是单层实体", out == "<msg><text>&amp;amp;</text></msg>", out)
+
+    print("[13] 幂等性")
+    p = mk({"replacements": ["星月/星师傅"]})
+    once = run(p, "<msg><text>星月</text></msg>")
+    twice = run(p, once)
+    check("二次改写不再变化", once == twice, f"{once} / {twice}")
+
+    print()
+    print("=" * 56)
+    print(f"总计 {PASS + FAIL} 条断言：通过 {PASS}，失败 {FAIL}")
+    print("=" * 56)
+    if FAIL:
+        print("失败项：", ", ".join(FAILED))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

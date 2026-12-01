@@ -1,62 +1,619 @@
+"""输出改写器（Output Rewriter）for KiraAI.
+
+本插件只做两件事，但都发生在**模型响应写入历史之前**：
+
+1. 词面替换：把机器人输出里的词换成另一个词（例如 星月 → 星师傅）。
+   因为改的是 ``resp.text_response``，所以发送内容、会话记忆、出站归档
+   三处完全一致 —— 模型下一轮读到的历史也是替换后的。
+
+2. 无意义回复过滤（默认关闭）：整条回复只有「罐头话术」时不发送。
+   过滤后往历史里写什么由 ``filter_placeholder`` 决定：
+     * 自定义标签（默认 ``<retry/>``）：不发送，也不会被 z/S 聊天插件判成
+       「AI 空消息」，因此不会触发持续对话的空停；
+     * ``<msg/>``：框架原生沉默；
+     * 空内容：历史里什么都不留（个别渠道不接受空消息，请谨慎）。
+
+设计约束（都是踩过的坑）：
+
+* 只替换**文本节点**，绝不碰标签名与属性；代码围栏内不替换。
+* 单遍替换（所有规则合成一个正则），因此 ``A→B`` 与 ``B→C`` 不会链式连改，
+  也不会出现 ``\\1`` 这种替换模板注入。
+* 部分命中时**整块删除** ``<msg>…</msg>``，绝不把块清空成 ``<msg></msg>``：
+  框架的 ``add_message_ids`` 按 ``<msg>`` 下标贴 message_id，块数一变就会
+  让后面所有消息的 id 错位。
+* acc 提速器会「边写边发」，所以这里同时包一层它的 ``emit`` 并同步已发台账，
+  保证替换后的文本不会被当成「没发过」而重复投递。
+"""
+
+from __future__ import annotations
+
+import html
 import re
-from core.plugin import BasePlugin, logger, on, Priority
+import xml.etree.ElementTree as ET
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
 from core.chat.message_utils import KiraMessageBatchEvent
-from core.chat.message_elements import Text
+from core.plugin import BasePlugin, Priority, logger, on
+from core.provider import LLMResponse
+
+PLUGIN_ID = "output_word_replacer"
+ACC_PLUGIN_ID = "kira_accelerator"
+
+# 默认「重试」标签：未注册的根级标签，框架会静默忽略（不发送），
+# 但它在历史里是非空的，模型能看出这一轮出了状况。
+DEFAULT_PLACEHOLDER_TAG = "retry"
+# 与已注册根标签撞名时的退路（本插件自己的前缀）。
+FALLBACK_PLACEHOLDER_TAG = "owr_retry"
+
+DEFAULT_FILTER_PATTERNS = [
+    "Sorry, I haven't learned how to answer this question yet and cannot provide relevant information at this time.",
+    "作为一个人工智能语言模型，我还没学习如何回答这个问题，您可以向我问一些其它的问题，我会尽力帮您解决的。",
+    "The prompt could not be submitted. The prompt contains sensitive words that violate Google's "
+    "[Generative AI Prohibited Use policy](https://policies.google.com/terms/generative-ai/use-policy). "
+    "Try rephrasing the prompt. If you think this was an error, "
+    "[send feedback](https://aistudio.google.com/docs/troubleshooting).",
+]
+
+# 标签切分（属性里的 > 不常见，按最朴素的尖括号配对即可；替换只在标签外进行）
+_TAG_RE = re.compile(r"<[^>]*>")
+
+# <msg> 扫描：开口（含自闭合）与任意定界符
+_MSG_OPEN_RE = re.compile(r"<msg(?:\s[^>]*?)?(/?)>")
+_MSG_ANY_RE = re.compile(r"<msg(?:\s[^>]*?)?(/?)>|</msg\s*>")
+
+# 规则分隔符
+_RULE_ARROWS = ("=>", "→")
+
+# 标签名合法性
+_TAG_NAME_RE = re.compile(r"[A-Za-z_][\w-]*")
 
 
-class OutputReplacerPlugin(BasePlugin):
+def _unescape_rule(text: str) -> str:
+    """解析规则里的转义：``\\/`` → ``/``、``\\\\`` → ``\\``。"""
+    out = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text) and text[i + 1] in "/\\":
+            out.append(text[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_rule(line: str) -> tuple[str | None, str | None]:
+    """把一行规则拆成 (原词, 替换词)。替换词可以为空（=删除）。"""
+    for arrow in _RULE_ARROWS:
+        if arrow in line:
+            old, new = line.split(arrow, 1)
+            return _unescape_rule(old.strip()), _unescape_rule(new.strip())
+
+    # 斜杠：只认第一个**未转义**的 /
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            i += 2
+            continue
+        if ch == "/":
+            return _unescape_rule(line[:i].strip()), _unescape_rule(line[i + 1:].strip())
+        i += 1
+    return None, None
+
+
+class OutputRewriterPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
-        raw_rules = cfg.get("replacements", [])
-        self.replacements = self._parse_rules(raw_rules)
-        # 编译正则，提高性能
-        self.patterns = {}
-        for old, new in self.replacements.items():
-            self.patterns[old] = (re.compile(re.escape(old)), new)
+        cfg = cfg if isinstance(cfg, dict) else {}
 
-    def _parse_rules(self, rules: list) -> dict:
-        mapping = {}
-        if not rules:
+        self.enabled = bool(cfg.get("enabled", True))
+
+        # ---- 词面替换 ----
+        self.rules = self._parse_rules(cfg.get("replacements", []))
+        self._rule_pattern = None
+        if self.rules:
+            ordered = sorted(self.rules, key=len, reverse=True)
+            self._rule_pattern = re.compile("|".join(re.escape(k) for k in ordered))
+
+        # ---- 无意义回复过滤 ----
+        self.filter_enabled = bool(cfg.get("filter_enabled", False))
+        self.filter_match = str(cfg.get("filter_match", "严格（逐字）"))
+        self._loose = self.filter_match.startswith("宽松")
+        raw_patterns = cfg.get("filter_patterns")
+        if raw_patterns is None:
+            # 配置文件里没这个键时（首次安装/旧配置），用内置的三条兜底
+            raw_patterns = DEFAULT_FILTER_PATTERNS
+        self._patterns, self._regexes = self._parse_filters(raw_patterns)
+        self.placeholder_mode = str(cfg.get("filter_placeholder", "自定义标签"))
+        self.placeholder_tag_raw = str(cfg.get("filter_placeholder_tag", "") or "")
+
+        # 已注册标签缓存（避免自定义占位标签撞上真正的根级标签）
+        self._root_tags: set[str] = set()
+        self._msg_tags: set[str] = set()
+
+        # acc 协同只保存「自己挂上去的那一层」
+        self._acc_instance = None
+        self._acc_original = None
+
+    # ================= 配置解析 =================
+
+    @staticmethod
+    def _parse_rules(raw: Any) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        if not isinstance(raw, list):
+            if raw:
+                logger.warning("[输出改写器] replacements 必须是列表，已忽略当前值")
             return mapping
-        for item in rules:
+        for item in raw:
             if not isinstance(item, str):
+                logger.warning("[输出改写器] 跳过非字符串规则: %r", item)
                 continue
-            item = item.strip()
-            if not item or item.startswith('#'):
+            line = item.strip()
+            if not line or line.startswith("#"):
                 continue
-            if '/' in item:
-                parts = item.split('/', 1)
-                old = parts[0].strip()
-                new = parts[1].strip()
-                if old and new:
-                    mapping[old] = new
-            else:
-                logger.warning(f"跳过无效规则: {item}")
+            old, new = _split_rule(line)
+            if old is None:
+                logger.warning("[输出改写器] 规则缺少分隔符（用 / 、=> 或 →）: %r", line)
+                continue
+            if not old:
+                logger.warning("[输出改写器] 规则原词为空，已跳过: %r", line)
+                continue
+            if old in mapping:
+                logger.warning("[输出改写器] 重复的原词，保留第一条: %r", old)
+                continue
+            mapping[old] = new or ""
         return mapping
 
-    def _replace_text(self, text: str) -> str:
-        if not text:
+    def _parse_filters(self, raw: Any) -> tuple[set[str], list[re.Pattern]]:
+        patterns: set[str] = set()
+        regexes: list[re.Pattern] = []
+        if not isinstance(raw, list):
+            if raw:
+                logger.warning("[输出改写器] filter_patterns 必须是列表，已忽略当前值")
+            return patterns, regexes
+        for item in raw:
+            if not isinstance(item, str):
+                continue
+            line = item.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("re:"):
+                try:
+                    regexes.append(re.compile(line[3:].strip()))
+                except re.error as exc:
+                    logger.warning("[输出改写器] 正则模板无效，已跳过: %r (%s)", line, exc)
+                continue
+            patterns.add(self._normalize(line))
+        return patterns, regexes
+
+    # ================= 归一化 / 匹配 =================
+
+    @staticmethod
+    def _visible(block: str) -> str:
+        """取出可见文本：去标签、反转义、空白压成单空格。
+
+        严格模式只做到这里 —— 大小写、标点、引号、链接都属于内容，
+        不做任何"宽容"处理，避免误伤正常回复。
+        """
+        text = _TAG_RE.sub("", block or "")
+        text = html.unescape(text)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _normalize(self, text: str) -> str:
+        text = self._visible(text)
+        if not self._loose:
             return text
-        for old, (pattern, new) in self.patterns.items():
-            text = pattern.sub(new, text)
+        # 宽松模式（需用户显式开启）：只在"同一个字符的不同写法"上让步
+        text = (
+            text.replace("’", "'").replace("‘", "'").replace("ʼ", "'")
+            .replace("“", '"').replace("”", '"')
+        )
+        text = re.sub(r"\[([^\]]*)\]\((?:https?://)?[^)]*\)", r"\1", text)
+        text = re.sub(r"https?://\S+", " ", text)
+        text = text.lower()
+        text = re.sub(r"\s+", " ", text).strip()
+        text = re.sub(r"\(\s*\)|（\s*）", "", text)
+        return text.strip("。．.!！?？,，、;；:：…~～ ")
+
+    def _matches_canned(self, text: str) -> bool:
+        if not text:
+            return False
+        probe = self._normalize(text)
+        if probe in self._patterns:
+            return True
+        for regex in self._regexes:
+            try:
+                if regex.fullmatch(probe):
+                    return True
+            except Exception:
+                logger.debug("[输出改写器] 正则匹配异常（忽略）", exc_info=True)
+        return False
+
+    # ================= 文本改写 =================
+
+    def _replace_segment(self, seg: str) -> str:
+        """在一个纯文本片段里做单遍替换。
+
+        先在**反转义后**的文本上匹配（这样规则里的 ``&``、``<`` 和用户看到的
+        字符一致，也不会把 ``&amp;`` 里的 ``amp`` 当成正文改掉），命中后再统一
+        转义回去。没命中就原样返回，绝不动已有的实体写法。
+        """
+        if not seg:
+            return seg
+        decoded = html.unescape(seg)
+        new = self._rule_pattern.sub(lambda m: self.rules[m.group(0)], decoded)
+        if new == decoded:
+            return seg
+        return xml_escape(new)
+
+    def _rewrite_plain(self, text: str) -> str:
+        """纯文本片段内做单遍替换；代码围栏内保持原样。"""
+        if not self._rule_pattern or not text:
+            return text
+        if "```" not in text:
+            return self._replace_segment(text)
+        parts = text.split("```")
+        for i in range(0, len(parts), 2):
+            parts[i] = self._replace_segment(parts[i])
+        return "```".join(parts)
+
+    def _rewrite_text_nodes(self, xml_text: str) -> str:
+        """只改「机器人说出口的话」，标签名、属性、功能标签的值都不动。
+
+        用一个小栈跟踪当前所在元素：
+          * 栈为空（裸文本，修复器随后会补包成 <msg>）→ 替换
+          * 栈顶是 <text> → 替换
+          * 其余（<reasoning>、<ignore>、<record> 的值等）→ 原样保留
+        """
+        if not self._rule_pattern or not xml_text:
+            return xml_text
+
+        out: list[str] = []
+        stack: list[str] = []
+        pos = 0
+        for match in _TAG_RE.finditer(xml_text):
+            chunk = xml_text[pos:match.start()]
+            if chunk and (not stack or stack[-1] == "text"):
+                out.append(self._rewrite_plain(chunk))
+            else:
+                out.append(chunk)
+
+            token = match.group(0)
+            out.append(token)
+            pos = match.end()
+
+            if token.startswith("</"):
+                name = token[2:].strip(">").strip().split()[0] if token[2:].strip(">").strip() else ""
+                name = name.lower()
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i] == name:
+                        del stack[i:]
+                        break
+            elif token.startswith("<!") or token.startswith("<?"):
+                continue
+            elif token.endswith("/>"):
+                continue
+            else:
+                name = token[1:].strip(">").strip().split()[0] if token[1:].strip(">").strip() else ""
+                stack.append(name.lower())
+
+        tail = xml_text[pos:]
+        if tail and (not stack or stack[-1] == "text"):
+            out.append(self._rewrite_plain(tail))
+        else:
+            out.append(tail)
+        return "".join(out)
+
+    # ================= 过滤器 =================
+
+    @staticmethod
+    def _split_msg_blocks(text: str) -> list[tuple[bool, str]]:
+        """按深度配对切出 ``<msg>`` 块与散段，顺序保持。"""
+        segments: list[tuple[bool, str]] = []
+        pos = 0
+        length = len(text)
+        while pos < length:
+            match = _MSG_OPEN_RE.search(text, pos)
+            if not match:
+                tail = text[pos:]
+                if tail.strip():
+                    segments.append((False, tail))
+                break
+            if match.start() > pos:
+                gap = text[pos:match.start()]
+                if gap.strip():
+                    segments.append((False, gap))
+            if match.group(1) == "/":
+                segments.append((True, match.group(0)))
+                pos = match.end()
+                continue
+            depth = 1
+            scan = match.end()
+            closed = False
+            while depth > 0:
+                nxt = _MSG_ANY_RE.search(text, scan)
+                if not nxt:
+                    break
+                if nxt.group(0).startswith("</"):
+                    depth -= 1
+                    if depth == 0:
+                        segments.append((True, text[match.start():nxt.end()]))
+                        pos = nxt.end()
+                        closed = True
+                        break
+                elif nxt.group(1) == "/":
+                    pass
+                else:
+                    depth += 1
+                scan = nxt.end()
+            if not closed:
+                segments.append((True, text[match.start():]))
+                pos = length
+        return segments
+
+    @staticmethod
+    def _block_is_empty(block: str) -> bool:
+        """``<msg>`` 里是否已经没有任何框架会发送的内容。
+
+        框架只读 msg 直接子元素的**直接文本**；``<text></text>`` 会产出
+        ``Text("")``（照样发送），所以这里要把它当作"空"处理并整块删除。
+        """
+        try:
+            root = ET.fromstring(block)
+        except Exception:
+            return False
+        if root.tag != "msg":
+            return False
+        for child in root:
+            if child.tag != "text":
+                return False
+            if (child.text or "").strip():
+                return False
+        return True
+
+    def _resolve_placeholder(self) -> str:
+        if self.placeholder_mode.startswith("空内容"):
+            return ""
+        if self.placeholder_mode.startswith("<msg"):
+            return "<msg/>"
+
+        raw = (self.placeholder_tag_raw or "").strip().strip("<>").strip("/").strip()
+        name = raw if _TAG_NAME_RE.fullmatch(raw or "") else ""
+        if not name:
+            name = DEFAULT_PLACEHOLDER_TAG
+
+        # 只有**根级**注册标签会被框架当作 RootTagAction 执行；msg 级同名标签
+        # 在根位置本来就会被忽略，不需要改名。
+        if name in self._root_tags:
+            if FALLBACK_PLACEHOLDER_TAG not in self._root_tags:
+                logger.warning(
+                    "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，改用 <%s>",
+                    name, FALLBACK_PLACEHOLDER_TAG,
+                )
+                name = FALLBACK_PLACEHOLDER_TAG
+            else:
+                logger.warning(
+                    "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，退回 <msg/>", name)
+                return "<msg/>"
+        return f"<{name}/>"
+
+    def _filter_or_placeholder(self, text: str, use_placeholder: bool = True) -> str:
+        segments = self._split_msg_blocks(text)
+        msg_blocks = [piece for is_msg, piece in segments if is_msg]
+        if not msg_blocks:
+            return text
+
+        # 1) 整条回复（所有 <msg> 的可见文本拼起来）命中
+        # 两条 msg 可能是同一句话被模型拆开的：空格拼接与直接拼接都试一次
+        joined_space = " ".join(self._visible(piece) for piece in msg_blocks)
+        joined_raw = "".join(self._visible(piece) for piece in msg_blocks)
+        if self._matches_canned(joined_space) or self._matches_canned(joined_raw):
+            others = "".join(piece for is_msg, piece in segments if not is_msg)
+            # 同时存在 root 标签时不再追加占位：两个裸块会让 xml 修复器把
+            # 整段当"末尾散段"包进 <msg>，root 级标签会被降级（父级不符而失效）。
+            if others.strip() or not use_placeholder:
+                return others
+            return self._resolve_placeholder()
+
+        # 2) 逐块判定：命中整块删除（保持 <msg> 数与链数同步）
+        kept: list[str] = []
+        removed = 0
+        remaining = 0
+        for is_msg, piece in segments:
+            if is_msg and self._matches_canned(self._visible(piece)):
+                removed += 1
+                continue
+            if is_msg:
+                remaining += 1
+            kept.append(piece)
+
+        if not removed:
+            return text
+        if not remaining:
+            others = "".join(piece for is_msg, piece in segments if not is_msg)
+            if others.strip() or not use_placeholder:
+                return others
+            return self._resolve_placeholder()
+        return "".join(kept)
+
+    def _drop_empty_blocks(self, text: str) -> str:
+        """删掉替换后已经空掉的 <msg>（否则会发出一条空气泡）。"""
+        segments = self._split_msg_blocks(text)
+        if not any(is_msg and self._block_is_empty(piece) for is_msg, piece in segments):
+            return text
+        return "".join(piece for is_msg, piece in segments if not (is_msg and self._block_is_empty(piece)))
+
+    # ================= 主流程 =================
+
+    @staticmethod
+    def _is_parseable(text: str) -> bool:
+        try:
+            ET.fromstring(f"<root>{text}</root>")
+            return True
+        except Exception:
+            return False
+
+    def _transform(self, raw: str, *, allow_filter: bool = True, use_placeholder: bool = True) -> str:
+        # ★ 先过滤、后替换：过滤必须对着模型的原文判定。
+        #   否则一条「回答→答复」的替换规则会把罐头话术改掉，滤网永远不命中。
+        text = raw
+        if self.filter_enabled and allow_filter:
+            text = self._filter_or_placeholder(text, use_placeholder=use_placeholder)
+
+        if self._rule_pattern:
+            new = self._rewrite_text_nodes(text)
+            if new != text:
+                # 只有替换真的改动了内容，才清理被掏空的 <msg>；
+                # 否则会把模型自己写的 <msg/>（合法沉默）也误删。
+                new = self._drop_empty_blocks(new)
+            text = new
         return text
 
+    @on.llm_request(priority=Priority.LOW)
+    async def cache_registered_tags(self, event, req, tag_set, *_):
+        """缓存已注册标签名，供自定义占位标签撞名检测。
+
+        acc 的引擎工厂是在请求发出时创建的，所以协同必须在这里挂，
+        否则要等到下一轮才生效。
+        """
+        self._try_attach_acc()
+        try:
+            self._root_tags = {t.name for t in tag_set.get_all_root()}
+            self._msg_tags = {t.name for t in tag_set.get_all()}
+        except Exception:
+            logger.debug("[输出改写器] 标签缓存失败（忽略）", exc_info=True)
+
+    @on.llm_response(priority=Priority.HIGH + 10)
+    async def rewrite_response(self, event: KiraMessageBatchEvent, resp: LLMResponse, *_):
+        if not self.enabled:
+            return
+        if not self._rule_pattern and not self.filter_enabled:
+            return  # 什么都没配：零侵入，连 <msg/> 都不碰
+        # 插件热重载/加载顺序变化后自动重挂 acc
+        self._try_attach_acc()
+
+        raw = getattr(resp, "text_response", "") or ""
+        if not raw or getattr(resp, "status", "success") == "error":
+            return
+
+        try:
+            # 带 tool_calls 的中间步只换词，不做"整条吞掉"——
+            # 那会吞掉工具前的解说，甚至打断工具循环。
+            new = self._transform(raw, allow_filter=not getattr(resp, "tool_calls", None))
+        except Exception:
+            logger.exception("[输出改写器] 改写异常，保持原文")
+            return
+
+        if new == raw:
+            return
+        if not self._is_parseable(new):
+            logger.warning("[输出改写器] 改写结果不可解析，已回滚原文")
+            return
+
+        resp.text_response = new
+        logger.debug("[输出改写器] 已改写本轮输出（%d → %d 字符）", len(raw), len(new))
+
+    # ================= acc 提速器协同 =================
+
+    def _try_attach_acc(self) -> None:
+        if not (self.enabled and (self._rule_pattern or self.filter_enabled)):
+            return
+        try:
+            inst = self.ctx.get_plugin_inst(ACC_PLUGIN_ID)
+        except Exception:
+            return
+        if inst is None:
+            return
+        current = getattr(inst, "_make_engine", None)
+        if not callable(current):
+            return
+        if getattr(current, "_owr_owner", None) is self:
+            self._acc_instance = inst
+            self._acc_original = getattr(current, "_owr_original", None)
+            return
+        if self._acc_instance is inst:
+            return  # 已有别的包装层，不重复叠加
+
+        original = getattr(current, "_owr_original", current)
+
+        def make_engine(request=None):
+            engine = original(request)
+            try:
+                self._instrument_engine(engine)
+            except Exception:
+                logger.exception("[输出改写器] acc 引擎协同异常（按原引擎放行）")
+            return engine
+
+        make_engine._owr_owner = self
+        make_engine._owr_original = original
+        inst._make_engine = make_engine
+        self._acc_instance = inst
+        self._acc_original = original
+        logger.info("[输出改写器] 已接入 acc 抢发协同（替换 + 台账同步）")
+
+    def _instrument_engine(self, engine) -> None:
+        if getattr(engine, "_owr_instrumented", False):
+            return
+        original_emit = getattr(engine, "emit", None)
+        if callable(original_emit):
+            async def emit_rewritten(seg):
+                if not self.enabled:
+                    return await original_emit(seg)
+                try:
+                    new = self._transform(seg, allow_filter=self.filter_enabled, use_placeholder=False)
+                except Exception:
+                    logger.exception("[输出改写器] acc 抢发段改写异常（按原段放行）")
+                    return await original_emit(seg)
+                if not new.strip():
+                    # 整段被过滤：视为已消费但不投递，保住 acc 的防重复台账
+                    return True
+                return await original_emit(new)
+
+            engine.emit = emit_rewritten
+
+        previous = getattr(engine, "on_complete", None)
+
+        def complete(resp):
+            try:
+                segs = resp.__dict__.get("_accel_early_sent_segments")
+                if isinstance(segs, list):
+                    # 与 text_response 用同一套变换，保证 strip_by_content 仍能锚定
+                    resp.__dict__["_accel_early_sent_segments"] = [
+                        self._transform(seg, allow_filter=self.filter_enabled, use_placeholder=False)
+                        for seg in segs
+                    ]
+            except Exception:
+                logger.exception("[输出改写器] acc 台账同步异常（保留原台账）")
+            if previous is not None:
+                previous(resp)
+
+        engine.on_complete = complete
+        engine._owr_instrumented = True
+
+    def _detach_acc(self) -> None:
+        inst, original = self._acc_instance, self._acc_original
+        if inst is not None and original is not None:
+            try:
+                if getattr(inst._make_engine, "_owr_owner", None) is self:
+                    inst._make_engine = original
+            except Exception:
+                logger.debug("[输出改写器] acc 协同卸载跳过", exc_info=True)
+        self._acc_instance = self._acc_original = None
+
+    # ================= 生命周期 =================
+
     async def initialize(self):
-        logger.info(f"OutputReplacerPlugin initialized with {len(self.replacements)} replacement rules")
+        logger.info(
+            "[输出改写器] 已加载：%d 条替换规则，过滤=%s（%d 条模板，%s匹配），占位=%s",
+            len(self.rules), "开" if self.filter_enabled else "关",
+            len(self._patterns) + len(self._regexes),
+            "宽松" if self._loose else "严格",
+            self.placeholder_mode,
+        )
 
     async def terminate(self):
-        pass
-
-    @on.after_xml_parse(priority=Priority.HIGH)
-    async def replace_xml_parsed(self, event: KiraMessageBatchEvent, message_chains: list):
-        """在 AFTER_XML_PARSE 中修改消息链中的文本元素"""
-        if not message_chains:
-            return
-        for chain in message_chains:
-            for elem in chain.message_list:
-                if isinstance(elem, Text):
-                    original = elem.text
-                    replaced = self._replace_text(original)
-                    if replaced != original:
-                        logger.info(f"替换文本: {original} -> {replaced}")
-                        elem.text = replaced
+        self._detach_acc()
+        logger.info("[输出改写器] 已卸载")

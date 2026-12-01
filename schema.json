@@ -1,11 +1,59 @@
 {
+    "enabled": {
+        "name": "启用插件",
+        "type": "switch",
+        "default": true,
+        "hint": "总开关。关闭后不做任何改写，模型输出原样发送。"
+    },
     "replacements": {
         "name": "替换规则",
         "type": "list",
-        "default": ["星月/星师傅"],
-        "hint": "每条规则一行，格式：原始词/替换词。例如：星月/星师傅\n你好/哈喽",
-        "items": {
-            "type": "string"
-        }
+        "default": [
+            "星月/星师傅"
+        ],
+        "hint": "每行一条：原词/替换词。例：星月/星师傅。只改机器人自己的话，之后它读到的历史也是改过的。"
+    },
+    "filter_enabled": {
+        "name": "过滤无意义回复",
+        "type": "switch",
+        "default": false,
+        "hint": "打开后，机器人整条回复只有下面这些「废话模板」时就不发出去。"
+    },
+    "filter_patterns": {
+        "name": "无意义回复模板",
+        "type": "list",
+        "default": [
+            "Sorry, I haven't learned how to answer this question yet and cannot provide relevant information at this time.",
+            "作为一个人工智能语言模型，我还没学习如何回答这个问题，您可以向我问一些其它的问题，我会尽力帮您解决的。",
+            "The prompt could not be submitted. The prompt contains sensitive words that violate Google's [Generative AI Prohibited Use policy](https://policies.google.com/terms/generative-ai/use-policy). Try rephrasing the prompt. If you think this was an error, [send feedback](https://aistudio.google.com/docs/troubleshooting)."
+        ],
+        "hint": "每行一整句（从日志里复制原话）。默认逐字比对，只去标签和首尾空白；大小写、标点、引号、链接都要一致。"
+    },
+    "filter_match": {
+        "name": "匹配方式",
+        "type": "string",
+        "default": "严格（逐字）",
+        "options": [
+            "严格（逐字）",
+            "宽松（忽略大小写/引号/空白/链接）"
+        ],
+        "hint": "严格：逐字比对（推荐，绝不误伤）。宽松：额外忽略大小写、中英文引号、多余空格、结尾标点、Markdown 链接与网址。"
+    },
+    "filter_placeholder": {
+        "name": "过滤后历史里留什么",
+        "type": "string",
+        "default": "自定义标签",
+        "options": [
+            "自定义标签",
+            "<msg/> 沉默占位",
+            "空内容"
+        ],
+        "hint": "自定义标签：不发、也不被判成「AI 空消息」，不会停窗；缺点是历史里多一个模型没写过的标签，可能被模仿（模仿了也发不出去）。<msg/>：最稳，但 S 版会停窗。空内容：最干净，但个别渠道不接受空消息，可能让下一轮报错。"
+    },
+    "filter_placeholder_tag": {
+        "name": "自定义标签名",
+        "type": "string",
+        "default": "",
+        "hint": "留空＝retry。只填名字，不加尖括号；撞上已注册的根级标签会自动改用 owr_retry。"
     }
 }
