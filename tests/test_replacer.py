@@ -200,10 +200,22 @@ def main():
     check("空内容模式", run(p, f"<msg><text>{en}</text></msg>") == "")
     p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry"})
     p._root_tags = {"retry"}
-    check("撞根级标签 → owr_retry", run(p, f"<msg><text>{en}</text></msg>") == "<owr_retry/>")
+    check("主标签撞根级 → 备选 owr_retry", run(p, f"<msg><text>{en}</text></msg>") == "<owr_retry/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry",
+            "filter_placeholder_fallback_tag": "my_fb"})
+    p._root_tags = {"retry"}
+    check("备选标签可自定义", run(p, f"<msg><text>{en}</text></msg>") == "<my_fb/>")
     p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry"})
     p._root_tags = {"retry", "owr_retry"}
-    check("两级都撞 → <msg/>", run(p, f"<msg><text>{en}</text></msg>") == "<msg/>")
+    check("两级都撞：默认不退回 <msg/>", run(p, f"<msg><text>{en}</text></msg>") == "<owr_retry/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry",
+            "filter_placeholder_msg_fallback": True})
+    p._root_tags = {"retry", "owr_retry"}
+    check("两级都撞 + 开关打开 → <msg/>", run(p, f"<msg><text>{en}</text></msg>") == "<msg/>")
+    p = mk({"filter_enabled": True, "filter_placeholder_tag": "retry",
+            "filter_placeholder_fallback_tag": "坏 名字"})
+    p._root_tags = {"retry"}
+    check("非法备选名 → owr_retry", run(p, f"<msg><text>{en}</text></msg>") == "<owr_retry/>")
     p = mk({"filter_enabled": True, "filter_placeholder_tag": "bad name!"})
     check("非法名字 → retry", run(p, f"<msg><text>{en}</text></msg>") == "<retry/>")
     p = mk({"filter_enabled": True, "filter_placeholder_tag": "星"})

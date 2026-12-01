@@ -197,6 +197,9 @@ class OutputRewriterPlugin(BasePlugin):
         self._patterns, self._regexes = self._parse_filters(raw_patterns)
         self.placeholder_mode = str(cfg.get("filter_placeholder", "自定义标签"))
         self.placeholder_tag_raw = str(cfg.get("filter_placeholder_tag", "") or "")
+        self.placeholder_fallback_raw = str(cfg.get("filter_placeholder_fallback_tag", "") or "")
+        # 两级标签都撞名时是否退回 <msg/>；默认关（不自动改变用户配置的标签）
+        self.placeholder_msg_fallback = bool(cfg.get("filter_placeholder_msg_fallback", False))
 
         # 已注册标签缓存（避免自定义占位标签撞上真正的根级标签）
         self._root_tags: set[str] = set()
@@ -463,31 +466,50 @@ class OutputRewriterPlugin(BasePlugin):
                 return False
         return True
 
+    @staticmethod
+    def _sanitize_tag_name(raw: str) -> str:
+        value = (raw or "").strip().strip("<>").strip("/").strip()
+        return value if _TAG_NAME_RE.fullmatch(value or "") else ""
+
     def _resolve_placeholder(self) -> str:
         if self.placeholder_mode.startswith("空内容"):
             return ""
         if self.placeholder_mode.startswith("<msg"):
             return "<msg/>"
 
-        raw = (self.placeholder_tag_raw or "").strip().strip("<>").strip("/").strip()
-        name = raw if _TAG_NAME_RE.fullmatch(raw or "") else ""
-        if not name:
-            name = DEFAULT_PLACEHOLDER_TAG
+        name = self._sanitize_tag_name(self.placeholder_tag_raw) or DEFAULT_PLACEHOLDER_TAG
 
         # 只有**根级**注册标签会被框架当作 RootTagAction 执行；msg 级同名标签
         # 在根位置本来就会被忽略，不需要改名。
-        if name in self._root_tags:
-            if FALLBACK_PLACEHOLDER_TAG not in self._root_tags:
-                logger.warning(
-                    "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，改用 <%s>",
-                    name, FALLBACK_PLACEHOLDER_TAG,
-                )
-                name = FALLBACK_PLACEHOLDER_TAG
-            else:
-                logger.warning(
-                    "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，退回 <msg/>", name)
-                return "<msg/>"
-        return f"<{name}/>"
+        if name not in self._root_tags:
+            return f"<{name}/>"
+
+        fallback = (
+            self._sanitize_tag_name(self.placeholder_fallback_raw)
+            or FALLBACK_PLACEHOLDER_TAG
+        )
+        if fallback not in self._root_tags:
+            logger.warning(
+                "[输出改写器] 占位标签 <%s> 与已注册根标签冲突，改用 <%s>",
+                name, fallback,
+            )
+            return f"<{fallback}/>"
+
+        if self.placeholder_msg_fallback:
+            logger.warning(
+                "[输出改写器] 占位标签 <%s> 与备选 <%s> 都和根级标签撞名，按配置退回 <msg/>",
+                name, fallback,
+            )
+            return "<msg/>"
+
+        # 默认不自动退回 <msg/>：仍然输出用户配置的备选标签。
+        # 若它确实是某个根级标签，框架会执行它 —— 这是用户显式选择的结果，只告警。
+        logger.warning(
+            "[输出改写器] 占位标签 <%s> 与备选 <%s> 都和根级标签撞名；"
+            "按配置不退回 <msg/>，仍输出 <%s>（同名根标签可能被执行）",
+            name, fallback, fallback,
+        )
+        return f"<{fallback}/>"
 
     def _filter_or_placeholder(self, text: str, use_placeholder: bool = True) -> str:
         segments = self._split_msg_blocks(text)

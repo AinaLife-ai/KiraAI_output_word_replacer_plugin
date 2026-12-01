@@ -54,6 +54,18 @@
         "name": "自定义标签名",
         "type": "string",
         "default": "",
-        "hint": "留空＝retry。只填名字，不加尖括号；撞上已注册的根级标签会自动改用 owr_retry。"
+        "hint": "留空＝retry。只填名字，不加尖括号；撞上已注册的根级标签会自动改用下面的备选标签。"
+    },
+    "filter_placeholder_fallback_tag": {
+        "name": "备选标签名",
+        "type": "string",
+        "default": "",
+        "hint": "主标签撞上已注册的根级标签时改用这个；留空＝owr_retry。只填名字，不加尖括号。"
+    },
+    "filter_placeholder_msg_fallback": {
+        "name": "两级都撞名时退回 <msg/>",
+        "type": "switch",
+        "default": false,
+        "hint": "关（默认）：仍输出你配置的标签（若同名根标签存在会被执行，日志会告警）。开：退回 <msg/>。"
     }
 }
