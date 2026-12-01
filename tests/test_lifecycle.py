@@ -143,6 +143,35 @@ def main():
     asyncio.run(p2.terminate())
     check("卸载干净", acc._make_engine is original)
 
+    print("[3.5] 被别的插件包在外层时的热重载")
+    acc3 = FakeAcc()
+    factory = acc3._make_engine
+    p3a = plugin(FakeCtx(acc3), replacements=["星月/旧称呼"])
+    p3a._try_attach_acc()
+    ours = acc3._make_engine
+
+    # 模拟 xml_修复器：再包一层，并把我们记成它的 original
+    def foreign_wrapper(request=None):
+        return ours(request)
+
+    foreign_wrapper._xtf_acc_original = ours
+    acc3._make_engine = foreign_wrapper
+
+    asyncio.run(p3a.terminate())
+    stale = acc3._make_engine()
+    asyncio.run(stale.emit("<msg><text>星月</text></msg>"))
+    check("terminate 后旧层退化为直通（不套旧规则）",
+          stale.sent == ["<msg><text>星月</text></msg>"], stale.sent)
+
+    p3b = plugin(FakeCtx(acc3), replacements=["星月/新称呼"])
+    p3b._try_attach_acc()
+    engine3 = acc3._make_engine()
+    asyncio.run(engine3.emit("<msg><text>星月</text></msg>"))
+    check("重挂后只执行当前规则", engine3.sent == ["<msg><text>新称呼</text></msg>"], engine3.sent)
+    asyncio.run(p3b.terminate())
+    check("最终还原到原始工厂", acc3._make_engine is not None
+          and getattr(acc3._make_engine, "_xtf_acc_original", None) is factory)
+
     print("[4] 幂等 / 重复处理")
     p3 = plugin()
     text = "<msg><text>星月来了</text></msg>"

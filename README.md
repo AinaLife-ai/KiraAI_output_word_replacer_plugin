@@ -152,7 +152,10 @@ re:The prompt could not be submitted\..*
 - **异常隔离**：主流程、acc 协同、台账同步各自 try/except，任何一步异常都退回原实现/原文。
 - **超大输出跳过**：单轮输出超过 256KB 时直接放弃改写（只记长度），不让事件循环被长文本占住。
 - **热重载去重**：KiraAI 3.4.0 的 reload 不会清 `registry._plugin_components[].hooks`，
-  插件在导入时只清理"本模块上次留下的"钩子登记，保证反复热更后每个钩子仍只执行一次。
+  插件在导入时只清理"本模块上次留下的"钩子登记，保证反复热更后每个钩子仍只执行一次
+  （实测 首次加载 / 改配置 / 磁盘重载 都是 1 个 request + 1 个 response）。
+- **旧 acc 包装失效**：`terminate` 会把包装层标记为直通；即使它还被夹在别的插件
+  （如 xml 修复器）的闭包里，也不会继续套用旧规则。
 
 ## 5. 常见问题
 
@@ -207,7 +210,7 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 热重载残留
 - **替换范围收紧**：只改 `<text>` 与裸文本，标签名/属性/功能标签值/`<reasoning>`/代码围栏一律不动。
 - **结构保护**：部分命中整块删除（`<msg>` 数与链数同步），替换后空块自动清理，输出必过 `ET` 自检，失败回滚原文。
 - **提速器协同**：包装 `emit` + 同步 `_accel_early_sent_segments`，抢发段不会被重复投递。
-- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 95 项断言的三套自检。
+- **配置**：新增 `enabled` / `filter_*`；manifest 补 `core_version` / `icon` / `tags` / `locales`；新增 98 项断言的三套自检。
 - **性能/热重载**（同一 PR 的加固）：标签扫描改线性（200KB 退化输入 23s → 1ms）；过滤路径每块只归一化一次；
   超大输出（>256KB）直接跳过；导入时清理上次残留的钩子登记，热更/改配置后钩子数稳定为 1+1。
 

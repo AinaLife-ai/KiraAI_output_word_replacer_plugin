@@ -202,9 +202,12 @@ class OutputRewriterPlugin(BasePlugin):
         self._root_tags: set[str] = set()
         self._msg_tags: set[str] = set()
 
-        # acc 协同只保存「自己挂上去的那一层」
+        # acc 协同只保存「自己挂上去的那一层」。
+        # _acc_active：terminate 后置 False。即使旧包装还夹在别的插件的闭包里，
+        # 它也会退化成直通，不会继续套用旧规则。
         self._acc_instance = None
         self._acc_original = None
+        self._acc_active = True
 
     # ================= 配置解析 =================
 
@@ -368,6 +371,9 @@ class OutputRewriterPlugin(BasePlugin):
             pos = end
 
             if token.startswith("</"):
+                if not stack:
+                    # 退化输入（成千上万个孤立 </msg>）时省掉标签名解析
+                    continue
                 name = token[2:].strip(">").strip().split()[0] if token[2:].strip(">").strip() else ""
                 name = name.lower()
                 for i in range(len(stack) - 1, -1, -1):
@@ -606,6 +612,31 @@ class OutputRewriterPlugin(BasePlugin):
 
     # ================= acc 提速器协同 =================
 
+    @staticmethod
+    def _splice_own_layers(node, depth: int = 0):
+        """把链条里「上一代本插件」的包装层摘掉（最多向下找 6 层）。
+
+        场景：本插件先包了 acc，随后别的插件（如 xml_修复器）又包在我们外面；
+        这时本插件热重载，terminate 够不到最外层，旧层会留在别人的包装里，
+        新实例再包一次就会变成「旧规则 + 新规则」两层。这里在挂载/卸载时
+        沿已知的包装属性把带 ``_owr_owner`` 标记的旧层剪掉。
+        """
+        if node is None or depth > 6:
+            return node
+        for attr in ("_xtf_acc_original", "_owr_original", "_acc_original"):
+            inner = getattr(node, attr, None)
+            if inner is None:
+                continue
+            if getattr(inner, "_owr_owner", None) is not None:
+                try:
+                    setattr(node, attr, getattr(inner, "_owr_original", None))
+                    logger.info("[输出改写器] 已摘掉上一代残留的 acc 包装层")
+                except Exception:
+                    logger.debug("[输出改写器] 摘除残留包装失败（忽略）", exc_info=True)
+                return node
+            OutputRewriterPlugin._splice_own_layers(inner, depth + 1)
+        return node
+
     def _try_attach_acc(self) -> None:
         if not (self.enabled and (self._rule_pattern or self.filter_enabled)):
             return
@@ -622,12 +653,18 @@ class OutputRewriterPlugin(BasePlugin):
             self._acc_instance = inst
             self._acc_original = getattr(current, "_owr_original", None)
             return
+        # 别人的包装层里可能还压着上一代本插件：先剪掉，避免新旧规则叠加
+        current = self._splice_own_layers(current)
+        if current is not getattr(inst, "_make_engine", None):
+            inst._make_engine = current
         if self._acc_instance is inst:
             return  # 已有别的包装层，不重复叠加
 
         original = getattr(current, "_owr_original", current)
 
         def make_engine(request=None):
+            if not self._acc_active or not self.enabled:
+                return original(request)
             engine = original(request)
             try:
                 self._instrument_engine(engine)
@@ -648,7 +685,7 @@ class OutputRewriterPlugin(BasePlugin):
         original_emit = getattr(engine, "emit", None)
         if callable(original_emit):
             async def emit_rewritten(seg):
-                if not self.enabled:
+                if not self.enabled or not self._acc_active:
                     return await original_emit(seg)
                 try:
                     new = self._transform(seg, allow_filter=self.filter_enabled, use_placeholder=False)
@@ -665,6 +702,10 @@ class OutputRewriterPlugin(BasePlugin):
         previous = getattr(engine, "on_complete", None)
 
         def complete(resp):
+            if not self._acc_active:
+                if previous is not None:
+                    previous(resp)
+                return
             try:
                 segs = resp.__dict__.get("_accel_early_sent_segments")
                 if isinstance(segs, list):
@@ -687,8 +728,12 @@ class OutputRewriterPlugin(BasePlugin):
             try:
                 if getattr(inst._make_engine, "_owr_owner", None) is self:
                     inst._make_engine = original
+                else:
+                    # 我们被别的插件包在里面：沿链条把本层剪掉
+                    self._splice_own_layers(inst._make_engine)
             except Exception:
                 logger.debug("[输出改写器] acc 协同卸载跳过", exc_info=True)
+        self._acc_active = False
         self._acc_instance = self._acc_original = None
 
     # ================= 生命周期 =================
