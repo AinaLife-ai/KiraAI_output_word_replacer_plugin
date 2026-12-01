@@ -1,7 +1,7 @@
 {
     "display_name": "输出改写器",
     "plugin_id": "output_word_replacer",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "author": "znq19",
     "description": "在AI输出前替换指定词汇，例如将'星月'替换为'星师傅'；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。",
     "repo": "https://github.com/znq19/KiraAI_output_word_replacer_plugin",

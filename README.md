@@ -1,4 +1,4 @@
-# KiraAI_output_word_replacer_plugin / 输出改写器 2.0.0
+# KiraAI_output_word_replacer_plugin / 输出改写器 2.0.1
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_output_word_replacer_plugin)
 
@@ -215,6 +215,13 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py  # 真实重载路
 
 <details>
 <summary><b>更新日志（点击展开）</b></summary>
+
+### 2.0.1
+
+- **规则改为空格敏感**：空格是内容的一部分，不再自动 `trim`。
+  ` 我认/` 只匹配带前导空格的「 我认」，不会误伤「我认为」；`星月/ 星师傅` 的替换结果带前导空格。
+- 右侧**完全留空**才是删除；想输出空格写 `星月/ `（斜杠后一个空格）或 `\s`。
+- 行首/行尾只去掉换行符，其余空白保留。
 
 ### 2.0.0
 
