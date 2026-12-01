@@ -172,6 +172,26 @@ def main():
     check("最终还原到原始工厂", acc3._make_engine is not None
           and getattr(acc3._make_engine, "_xtf_acc_original", None) is factory)
 
+    print("[3.6] 多替换随机 + acc 一致性")
+    acc4 = FakeAcc()
+    p4 = plugin(FakeCtx(acc4), replacements=["星月/星师傅", "星月/星老师"])
+    p4._try_attach_acc()
+    eng4 = acc4._make_engine()
+    asyncio.run(eng4.emit("<msg><text>星月甲</text></msg>"))
+    asyncio.run(eng4.emit("<msg><text>星月乙</text></msg>"))
+    sent = list(eng4.sent)
+    check("两个抢发段都完成了替换", len(sent) == 2 and all("星" in s for s in sent), sent)
+
+    resp = LLMResponse(text_response="<msg><text>星月甲</text></msg><msg><text>星月乙</text></msg>")
+    resp.__dict__["_accel_early_sent_segments"] = [
+        "<msg><text>星月甲</text></msg>", "<msg><text>星月乙</text></msg>"]
+    eng4.on_complete(resp)
+    asyncio.run(p4.rewrite_response(None, resp))
+    ledger = resp.__dict__.get("_accel_early_sent_segments", [])
+    check("台账与已发段完全一致", ledger == sent, f"{ledger} / {sent}")
+    check("最终正文包含两个已发段",
+          sent[0] in resp.text_response and sent[1] in resp.text_response, resp.text_response)
+
     print("[4] 幂等 / 重复处理")
     p3 = plugin()
     text = "<msg><text>星月来了</text></msg>"
