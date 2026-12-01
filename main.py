@@ -28,7 +28,9 @@
 from __future__ import annotations
 
 import html
+import random
 import re
+import zlib
 import xml.etree.ElementTree as ET
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -187,8 +189,9 @@ class OutputRewriterPlugin(BasePlugin):
 
         # ---- 词面替换 ----
         self.rules = self._parse_rules(cfg.get("replacements", []))
+        # 同一个原词可以配多个替换词：每次回复随机选一个
         # 只有存在「删除型规则」时，替换才可能把某个 <msg> 掏空
-        self._has_deletions = any(value == "" for value in self.rules.values())
+        self._has_deletions = any("" in values for values in self.rules.values())
         self._rule_pattern = None
         if self.rules:
             ordered = sorted(self.rules, key=len, reverse=True)
@@ -208,6 +211,8 @@ class OutputRewriterPlugin(BasePlugin):
         self.placeholder_fallback_raw = str(cfg.get("filter_placeholder_fallback_tag", "") or "")
         # 两级标签都撞名时是否退回 <msg/>；默认关（不自动改变用户配置的标签）
         self.placeholder_msg_fallback = bool(cfg.get("filter_placeholder_msg_fallback", False))
+        # 同句出现多次原词时：True=每次独立随机（可能出现多个名字），False=每句只选一个
+        self.per_occurrence = bool(cfg.get("random_per_occurrence", True))
         self._warned_placeholder: set[tuple] = set()
         self._oversize_warned = False
 
@@ -249,10 +254,12 @@ class OutputRewriterPlugin(BasePlugin):
             if not old:
                 logger.warning("[输出改写器] 规则原词为空，已跳过: %r", line)
                 continue
-            if old in mapping:
-                logger.warning("[输出改写器] 重复的原词，保留第一条: %r", old)
-                continue
-            mapping[old] = new or ""
+            mapping.setdefault(old, [])
+            value = new or ""
+            if value not in mapping[old]:
+                mapping[old].append(value)
+        if any(len(values) > 1 for values in mapping.values()):
+            logger.info("[输出改写器] 同一原词配置了多个替换，将按回复随机选择")
         return mapping
 
     def _parse_filters(self, raw: Any) -> tuple[set[str], list[re.Pattern]]:
@@ -333,7 +340,8 @@ class OutputRewriterPlugin(BasePlugin):
 
     # ================= 文本改写 =================
 
-    def _replace_segment(self, seg: str) -> str:
+    def _replace_segment(self, seg: str, rng: random.Random,
+                        per_occurrence: bool, choices: dict[str, str]) -> str:
         """在一个纯文本片段里做单遍替换。
 
         先在**反转义后**的文本上匹配（这样规则里的 ``&``、``<`` 和用户看到的
@@ -343,44 +351,49 @@ class OutputRewriterPlugin(BasePlugin):
         if not seg:
             return seg
         decoded = html.unescape(seg)
-        new = self._rule_pattern.sub(lambda m: self.rules[m.group(0)], decoded)
+
+        def _sub(match: re.Match) -> str:
+            old = match.group(0)
+            options = self.rules[old]
+            if len(options) == 1:
+                return options[0]
+            if per_occurrence:
+                return rng.choice(options)          # 同一句里也可出现不同名字
+            if old not in choices:
+                choices[old] = rng.choice(options)  # 每句只选一个
+            return choices[old]
+
+        new = self._rule_pattern.sub(_sub, decoded)
         if new == decoded:
             return seg
         return xml_escape(new)
 
-    def _rewrite_plain(self, text: str) -> str:
+    def _rewrite_plain(self, text: str, rng: random.Random,
+                       per_occurrence: bool, choices: dict[str, str]) -> str:
         """纯文本片段内做单遍替换；代码围栏内保持原样。"""
         if not self._rule_pattern or not text:
             return text
         if "```" not in text:
-            return self._replace_segment(text)
+            return self._replace_segment(text, rng, per_occurrence, choices)
         parts = text.split("```")
         for i in range(0, len(parts), 2):
-            parts[i] = self._replace_segment(parts[i])
+            parts[i] = self._replace_segment(parts[i], rng, per_occurrence, choices)
         return "```".join(parts)
 
-    def _rewrite_text_nodes(self, xml_text: str) -> str:
-        """只改「机器人说出口的话」，标签名、属性、功能标签的值都不动。
-
-        用一个小栈跟踪当前所在元素：
-          * 栈为空（裸文本，修复器随后会补包成 <msg>）→ 替换
-          * 栈顶是 <text> → 替换
-          * 其余（<reasoning>、<ignore>、<record> 的值等）→ 原样保留
-        """
-        if not self._rule_pattern or not xml_text:
-            return xml_text
-
+    def _rewrite_fragment(self, text: str, rng: random.Random) -> str:
+        """对一个片段做标签栈感知的替换（标签名/属性/功能标签值不动）。"""
+        choices: dict[str, str] = {}
         out: list[str] = []
         stack: list[str] = []
         pos = 0
-        for start, end in _iter_tag_spans(xml_text):
-            chunk = xml_text[pos:start]
+        for start, end in _iter_tag_spans(text):
+            chunk = text[pos:start]
             if chunk and (not stack or stack[-1] == "text"):
-                out.append(self._rewrite_plain(chunk))
+                out.append(self._rewrite_plain(chunk, rng, self.per_occurrence, choices))
             else:
                 out.append(chunk)
 
-            token = xml_text[start:end]
+            token = text[start:end]
             out.append(token)
             pos = end
 
@@ -402,18 +415,38 @@ class OutputRewriterPlugin(BasePlugin):
                 name = token[1:].strip(">").strip().split()[0] if token[1:].strip(">").strip() else ""
                 stack.append(name.lower())
 
-        tail = xml_text[pos:]
+        tail = text[pos:]
         if tail and (not stack or stack[-1] == "text"):
-            out.append(self._rewrite_plain(tail))
+            out.append(self._rewrite_plain(tail, rng, self.per_occurrence, choices))
         else:
             out.append(tail)
+        return "".join(out)
+
+    def _rewrite_text_nodes(self, xml_text: str, seed: int | None = None) -> str:
+        """按 ``<msg>`` 块分别改写；同一个块用固定种子，保证多遍处理结果一致。
+
+        为什么按块：acc 抢发的段、已发台账、最终 text_response 会分别走三次改写，
+        只有"同一个块文本 + 同一个种子"才能得到完全相同的结果，剥离才锚得上。
+        """
+        if not self._rule_pattern or not xml_text:
+            return xml_text
+        salt = seed if seed is not None else random.getrandbits(32)
+        out: list[str] = []
+        for _is_msg, piece in self._split_msg_blocks(xml_text, keep_gaps=True):
+            if not piece:
+                continue
+            mix = (zlib.crc32(piece.encode("utf-8", "surrogatepass")) ^ (salt & 0xFFFFFFFF)) & 0xFFFFFFFF
+            out.append(self._rewrite_fragment(piece, random.Random(mix)))
         return "".join(out)
 
     # ================= 过滤器 =================
 
     @staticmethod
-    def _split_msg_blocks(text: str) -> list[tuple[bool, str]]:
-        """按深度配对切出 ``<msg>`` 块与散段，顺序保持。"""
+    def _split_msg_blocks(text: str, keep_gaps: bool = False) -> list[tuple[bool, str]]:
+        """按深度配对切出 ``<msg>`` 块与散段，顺序保持。
+
+        keep_gaps=True 时保留块之间的空白（改写路径需要逐字节保真）。
+        """
         segments: list[tuple[bool, str]] = []
         pos = 0
         length = len(text)
@@ -421,12 +454,12 @@ class OutputRewriterPlugin(BasePlugin):
             match = _MSG_OPEN_RE.search(text, pos)
             if not match:
                 tail = text[pos:]
-                if tail.strip():
+                if tail and (keep_gaps or tail.strip()):
                     segments.append((False, tail))
                 break
             if match.start() > pos:
                 gap = text[pos:match.start()]
-                if gap.strip():
+                if gap and (keep_gaps or gap.strip()):
                     segments.append((False, gap))
             if match.group(1) == "/":
                 segments.append((True, match.group(0)))
@@ -604,7 +637,8 @@ class OutputRewriterPlugin(BasePlugin):
         except Exception:
             return False
 
-    def _transform(self, raw: str, *, allow_filter: bool = True, use_placeholder: bool = True) -> str:
+    def _transform(self, raw: str, *, allow_filter: bool = True, use_placeholder: bool = True,
+                   seed: int | None = None) -> str:
         # 超大输出直接放弃改写：宁可这一轮不替换，也不让事件循环长时间被占住。
         if len(raw) > MAX_OUTPUT_CHARS:
             if not self._oversize_warned:
@@ -620,7 +654,7 @@ class OutputRewriterPlugin(BasePlugin):
             text = self._filter_or_placeholder(text, use_placeholder=use_placeholder)
 
         if self._rule_pattern:
-            new = self._rewrite_text_nodes(text)
+            new = self._rewrite_text_nodes(text, seed)
             if new != text and self._has_deletions:
                 # 只有「删除型规则」真的可能把某个 <msg> 的 text 掏空；
                 # 普通替换不可能让非空文本变空，省掉逐块解析。
@@ -658,7 +692,10 @@ class OutputRewriterPlugin(BasePlugin):
         try:
             # 带 tool_calls 的中间步只换词，不做"整条吞掉"——
             # 那会吞掉工具前的解说，甚至打断工具循环。
-            new = self._transform(raw, allow_filter=not getattr(resp, "tool_calls", None))
+            # acc 抢发时已经选过的随机变体要沿用，否则正文与已发段对不上（会重复投递）
+            seed = getattr(resp, "_owr_seed", None)
+            new = self._transform(raw, allow_filter=not getattr(resp, "tool_calls", None),
+                                  seed=seed)
         except Exception:
             logger.exception("[输出改写器] 改写异常，保持原文")
             return
@@ -748,13 +785,15 @@ class OutputRewriterPlugin(BasePlugin):
     def _instrument_engine(self, engine) -> None:
         if getattr(engine, "_owr_instrumented", False):
             return
+        salt = random.getrandbits(32)
         original_emit = getattr(engine, "emit", None)
         if callable(original_emit):
             async def emit_rewritten(seg):
                 if not self.enabled or not self._acc_active:
                     return await original_emit(seg)
                 try:
-                    new = self._transform(seg, allow_filter=self.filter_enabled, use_placeholder=False)
+                    new = self._transform(seg, allow_filter=self.filter_enabled,
+                                          use_placeholder=False, seed=salt)
                 except Exception:
                     logger.exception("[输出改写器] acc 抢发段改写异常（按原段放行）")
                     return await original_emit(seg)
@@ -775,11 +814,14 @@ class OutputRewriterPlugin(BasePlugin):
             try:
                 segs = resp.__dict__.get("_accel_early_sent_segments")
                 if isinstance(segs, list):
-                    # 与 text_response 用同一套变换，保证 strip_by_content 仍能锚定
+                    # 与 text_response 用同一套变换（含同一组随机选择），
+                    # 保证 strip_by_content 仍能锚定、不重复投递
                     resp.__dict__["_accel_early_sent_segments"] = [
-                        self._transform(seg, allow_filter=self.filter_enabled, use_placeholder=False)
+                        self._transform(seg, allow_filter=self.filter_enabled,
+                                        use_placeholder=False, seed=salt)
                         for seg in segs
                     ]
+                resp.__dict__["_owr_seed"] = salt
             except Exception:
                 logger.exception("[输出改写器] acc 台账同步异常（保留原台账）")
             if previous is not None:
