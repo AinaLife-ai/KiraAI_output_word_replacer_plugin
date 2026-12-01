@@ -3,7 +3,7 @@
     "plugin_id": "output_word_replacer",
     "version": "2.0.0",
     "author": "znq19",
-    "description": "在模型输出写入历史前改写它：词面替换（之后的上下文也一致）、过滤罐头废话回复（可选三种占位），并与提速器抢发协同，绝不重复投递。",
+    "description": "在AI输出前替换指定词汇，例如将'星月'替换为'星师傅'；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。",
     "repo": "https://github.com/znq19/KiraAI_output_word_replacer_plugin",
     "core_version": ">=3.0.0",
     "tags": [
@@ -16,11 +16,11 @@
     "locales": {
         "zh": {
             "display_name": "输出改写器",
-            "description": "在模型输出写入历史前改写它：把指定词换成另一个词（模型下一轮读到的历史也一致），并可过滤「罐头废话」回复；与提速器抢发协同，不重复投递。"
+            "description": "在AI输出前替换指定词汇，例如将'星月'替换为'星师傅'；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。"
         },
         "en": {
             "display_name": "Output Rewriter",
-            "description": "Rewrite the model's reply before it is stored: literal word replacements that persist into later context, plus an optional filter for canned refusals, with accelerator early-send cooperation so nothing is delivered twice."
+            "description": "Replaces specified words before the AI reply is sent, e.g. '星月' -> '星师傅'; the rewrite is also stored in the model's history, with an optional filter for canned replies (off by default)."
         }
     }
 }
