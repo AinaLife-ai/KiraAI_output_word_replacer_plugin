@@ -53,14 +53,14 @@
     "filter_placeholder_tag": {
         "name": "自定义标签名",
         "type": "string",
-        "default": "",
-        "hint": "留空＝retry。只填名字，不加尖括号；撞上已注册的根级标签会自动改用下面的备选标签。"
+        "default": "<retry/>",
+        "hint": "填完整标签（带尖括号），例如 <retry/>。留空＝<retry/>；不要写属性。"
     },
     "filter_placeholder_fallback_tag": {
         "name": "备选标签名",
         "type": "string",
-        "default": "",
-        "hint": "主标签撞上已注册的根级标签时改用这个；留空＝owr_retry。只填名字，不加尖括号。"
+        "default": "<owr_retry/>",
+        "hint": "主标签撞上已注册的根级标签时改用这个，例如 <owr_retry/>。留空＝<owr_retry/>。"
     },
     "filter_placeholder_msg_fallback": {
         "name": "两级都撞名时退回 <msg/>",
