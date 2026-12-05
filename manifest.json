@@ -1,9 +1,9 @@
 {
     "display_name": "输出改写器",
     "plugin_id": "output_word_replacer",
-    "version": "2.1.0",
+    "version": "2.2.0",
     "author": "znq19",
-    "description": "在AI输出前替换指定词汇，例如将'星月'替换为'星师傅'；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。",
+    "description": "在AI输出写入历史前替换指定词汇（例：星月→星师傅）；支持防误伤（放过「我认为」「我认识」这类更长的词）、按词匹配与删除后的空白/标点清理；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。",
     "repo": "https://github.com/znq19/KiraAI_output_word_replacer_plugin",
     "core_version": ">=3.0.0",
     "tags": [
@@ -16,11 +16,11 @@
     "locales": {
         "zh": {
             "display_name": "输出改写器",
-            "description": "在AI输出前替换指定词汇，例如将'星月'替换为'星师傅'；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。"
+            "description": "在AI输出写入历史前替换指定词汇（例：星月→星师傅）；支持防误伤（放过「我认为」「我认识」这类更长的词）、按词匹配与删除后的空白/标点清理；改写会同步写进模型历史，并可过滤无意义的罐头回复（默认关）。"
         },
         "en": {
             "display_name": "Output Rewriter",
-            "description": "Replaces specified words before the AI reply is sent, e.g. '星月' -> '星师傅'; the rewrite is also stored in the model's history, with an optional filter for canned replies (off by default)."
+            "description": "Replaces specified words before the AI reply is written to history (e.g. 星月 -> 星师傅), with exemptions so longer words are left alone, word-boundary matching, and optional cleanup of stray spaces/punctuation after a deletion; the rewrite is also stored in the model's history, with an optional filter for canned replies (off by default)."
         }
     }
 }

@@ -112,6 +112,11 @@ def main():
     check("非列表配置不崩", p3.rules == {})
     p4 = mk({"replacements": ["没有分隔符"]})
     check("缺少分隔符被跳过", p4.rules == {})
+    # 分隔符取最先出现的那一个：替换值里含 → 或 => 不能再把整行劈错
+    check("替换值里的 → 不抢分隔符", owr._split_rule("星月/星→师傅") == ("星月", "星→师傅"))
+    check("替换值里的 => 不抢分隔符", owr._split_rule("a/b=>c") == ("a", "b=>c"))
+    check("箭头在斜杠前仍按箭头", owr._split_rule("a→b/c") == ("a", "b/c"))
+    check("转义斜杠不参与分隔", owr._split_rule("a\\/b/c") == ("a/b", "c"))
 
     print("[2] 替换机制")
     p = mk({"replacements": ["星月/星师傅", "星师傅/老师"]})
@@ -364,10 +369,20 @@ def main():
     check("裸文本正常聊天不误伤", run(p, "今天天气不错") == "今天天气不错")
     check("root 标签 + 裸文本不误删", run(p, "<ignore>none</ignore>") == "<ignore>none</ignore>")
     p2 = mk({"enabled": True})
+    import dataclasses
     from core.provider import LLMResponse
-    resp = LLMResponse(text_response=f"<msg><text>{en}</text></msg>", status="error")
-    asyncio.run(p2.rewrite_response(None, resp))
-    check("status=error 不处理", resp.text_response.startswith("<msg>"))
+    # 3.0.x 的 LLMResponse 没有 status 字段（3.1.2+ 才有）。有就验「错误响应不处理」，
+    # 没有就退回验「正常响应会被处理」，两边都算有效断言，不做 SKIP。
+    if any(f.name == "status" for f in dataclasses.fields(LLMResponse)):
+        resp = LLMResponse(text_response=f"<msg><text>{en}</text></msg>", status="error")
+        asyncio.run(p2.rewrite_response(None, resp))
+        check("status=error 不处理", resp.text_response.startswith("<msg>"))
+    else:
+        p2b = mk({"replacements": ["星月/星师傅"]})
+        resp = LLMResponse(text_response="<msg><text>星月</text></msg>")
+        asyncio.run(p2b.rewrite_response(None, resp))
+        check("正常响应被改写（该版本无 status 字段）",
+              resp.text_response == "<msg><text>星师傅</text></msg>", resp.text_response)
     p3 = mk({"replacements": ["星月/星师傅"]})
     resp = LLMResponse(text_response="<msg><text>星月</text></msg>", reasoning_content="星月")
     asyncio.run(p3.rewrite_response(None, resp))

@@ -263,6 +263,65 @@ def main():
     asyncio.run(p.handle_command(ev))
     check("del 单项", "已删除" in ctx.message_processor.sent[-1] and "甲" not in p.rules)
 
+    print("[4.5] 防误伤：工具与命令")
+    ctx_e = FakeCtx(tempfile.mkdtemp())
+    pe = mk(ctx_e, tools_enabled=True, commands_enabled=True,
+            command_allowed_users=["42"], forward_list=False,
+            replacements=["我认/"], exemptions=["我认/我认*"])
+    ev = SingleEvent("42", "/rep ex 我认/我认可")
+    asyncio.run(pe.handle_command(ev))
+    check("ex 新增成功", "已添加防误伤" in ctx_e.message_processor.sent[-1])
+    check("ex 写 exemptions", any(e[2] == "我认可" for e in pe._config_exempts.get("我认", [])),
+          pe._config_exempts)
+    ev = SingleEvent("42", "/rep ex 我认/我*认")
+    asyncio.run(pe.handle_command(ev))
+    check("ex 拒绝非法形状", "不是合法形状" in ctx_e.message_processor.sent[-1])
+    ev = SingleEvent("42", "/rep ex 我认/我认\\s")
+    asyncio.run(pe.handle_command(ev))
+    _stored = [e[3] for e in pe._config_exempts.get("我认", [])]
+    check("命令保留 \\s 原文（不被反转义成空格）",
+          any(x.endswith("\\s") for x in _stored), str(_stored))
+    ev = SingleEvent("42", "/rep unex 我认/我认\\s")
+    asyncio.run(pe.handle_command(ev))
+    check("unex 能删掉同一条",
+          not any(x.endswith("\\s") for x in
+                  [e[3] for e in pe._config_exempts.get("我认", [])]),
+          str([e[3] for e in pe._config_exempts.get("我认", [])]))
+
+    ev = SingleEvent("42", "/rep ex")
+    asyncio.run(pe.handle_command(ev))
+    check("ex 无参列出", "防误伤（共" in ctx_e.message_processor.sent[-1])
+    ev = SingleEvent("42", "/rep unex 我认/我认可")
+    asyncio.run(pe.handle_command(ev))
+    check("unex 删除成功", "已删除防误伤" in ctx_e.message_processor.sent[-1])
+    ev = SingleEvent("42", "/rep unex 我认/我认可")
+    asyncio.run(pe.handle_command(ev))
+    check("unex 未找到提示", "没有找到" in ctx_e.message_processor.sent[-1])
+
+    batch = Batch("42")
+    out = asyncio.run(pe._tool_manage(batch, action="add", target="exempt",
+                                     items=[{"old": "我认", "replacement": "*我认"}]))
+    check("工具 target=exempt 新增", "已新增 1 项防误伤" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="list", target="exempt"))
+    check("工具列出防误伤", "防误伤（共" in out and "*我认" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="delete", target="exempt",
+                                     items=[{"old": "我认", "replacement": "*我认"}]))
+    check("工具删除防误伤", "已删除 1 项防误伤" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="add", target="exempt",
+                                     items=[{"old": "我认", "replacement": "我*认"}]))
+    check("工具拒绝非法形状", "1 项无效" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="bogus", target="exempt"))
+    check("非法 action", "action 必须是" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="list", target="bogus"))
+    check("非法 target", "target 必须是" in out, out)
+
+    pe._tool_exempts.setdefault("我认", []).append(([], [], "我认/我认"))
+    pe._rebuild_exempts()
+    ev = SingleEvent("42", "/rep reset confirm")
+    asyncio.run(pe.handle_command(ev))
+    check("reset 同时清 tool_exemptions", not pe._tool_exempts, pe._tool_exempts)
+    check("reset 不动 exemptions", bool(pe._config_exempts), pe._config_exempts)
+
     ev = SingleEvent("42", "/rep help")
     asyncio.run(p.handle_command(ev))
     check("帮助保留彩蛋", "星月/星师傅" in ctx.message_processor.sent[-1])
