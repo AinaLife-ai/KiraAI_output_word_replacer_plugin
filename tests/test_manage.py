@@ -159,7 +159,7 @@ def call(p, event, **kwargs):
 def main():
     print("[1] 工具：开关 / 白名单 / 增删改查")
     p = mk()
-    check("默认关闭", call(p, Batch("1"), action="list") == "替换项管理工具未启用。")
+    check("默认关闭", "管理工具未启用" in call(p, Batch("1"), action="list"))
     check("无会话上下文直接拒绝", asyncio.run(p._tool_manage(None, action="list")).startswith("缺少会话上下文"))
     p = mk(tools_enabled=True)
     check("白名单为空 = 不限制", "原词 → 候选" in call(p, Batch("1"), action="list"))
@@ -263,6 +263,87 @@ def main():
     asyncio.run(p.handle_command(ev))
     check("del 单项", "已删除" in ctx.message_processor.sent[-1] and "甲" not in p.rules)
 
+    print("[4.2] 配置健壮性（畸形值不崩、前缀不被拆散）")
+    q = mk(command_prefixes="/rep")
+    check("字符串前缀不被拆成单字符", q.command_prefixes == ["/rep"], q.command_prefixes)
+    q = mk(command_prefixes="/rep,/仇恨之书")
+    check("逗号分隔的字符串能拆开", q.command_prefixes == ["/rep", "/仇恨之书"], q.command_prefixes)
+    q = mk(command_prefixes=["/rep", None, ""])
+    check("列表里的 None/空串被丢弃", q.command_prefixes == ["/rep"], q.command_prefixes)
+    q = mk(command_prefixes=[])
+    check("空前缀回落到默认", q.command_prefixes == owr.DEFAULT_COMMAND_PREFIXES, q.command_prefixes)
+    q = mk(tool_allowed_users=[None, "42"])
+    check("白名单里的 None 不变成 'None'", q.tool_allowed_users == ["42"], q.tool_allowed_users)
+    q = mk(command_allowed_users=[None])
+    check("命令白名单里的 None 被丢弃", q.command_allowed_users == [], q.command_allowed_users)
+
+    # 前缀被拆成单字符 ⇒ 任何 /x 开头的普通消息都会被 discard+stop 静默吞掉
+    ctx_s = FakeCtx(tempfile.mkdtemp())
+    q = mk(ctx_s, command_prefixes="/rep", commands_enabled=True)
+    ev = SingleEvent("42", "/随便说点什么")
+    asyncio.run(q.handle_command(ev))
+    check("非命令消息不被吞掉", not ev.discarded and not ctx_s.message_processor.sent,
+          f"discarded={ev.discarded}")
+
+    print("[4.5] 防误伤：工具与命令")
+    ctx_e = FakeCtx(tempfile.mkdtemp())
+    pe = mk(ctx_e, tools_enabled=True, commands_enabled=True,
+            command_allowed_users=["42"], forward_list=False,
+            replacements=["我认/"], exemptions=["我认/我认*"])
+    ev = SingleEvent("42", "/rep ex 我认/我认可")
+    asyncio.run(pe.handle_command(ev))
+    check("ex 新增成功", "已添加防误伤" in ctx_e.message_processor.sent[-1])
+    check("ex 写 exemptions", any(e[2] == "我认可" for e in pe._config_exempts.get("我认", [])),
+          pe._config_exempts)
+    ev = SingleEvent("42", "/rep ex 我认/我*认")
+    asyncio.run(pe.handle_command(ev))
+    check("ex 拒绝非法形状", "不是合法形状" in ctx_e.message_processor.sent[-1])
+    ev = SingleEvent("42", "/rep ex 我认/我认\\s")
+    asyncio.run(pe.handle_command(ev))
+    _stored = [e[3] for e in pe._config_exempts.get("我认", [])]
+    check("命令保留 \\s 原文（不被反转义成空格）",
+          any(x.endswith("\\s") for x in _stored), str(_stored))
+    ev = SingleEvent("42", "/rep unex 我认/我认\\s")
+    asyncio.run(pe.handle_command(ev))
+    check("unex 能删掉同一条",
+          not any(x.endswith("\\s") for x in
+                  [e[3] for e in pe._config_exempts.get("我认", [])]),
+          str([e[3] for e in pe._config_exempts.get("我认", [])]))
+
+    ev = SingleEvent("42", "/rep ex")
+    asyncio.run(pe.handle_command(ev))
+    check("ex 无参列出", "防误伤（共" in ctx_e.message_processor.sent[-1])
+    ev = SingleEvent("42", "/rep unex 我认/我认可")
+    asyncio.run(pe.handle_command(ev))
+    check("unex 删除成功", "已删除防误伤" in ctx_e.message_processor.sent[-1])
+    ev = SingleEvent("42", "/rep unex 我认/我认可")
+    asyncio.run(pe.handle_command(ev))
+    check("unex 未找到提示", "没有找到" in ctx_e.message_processor.sent[-1])
+
+    batch = Batch("42")
+    out = asyncio.run(pe._tool_manage(batch, action="add", target="exempt",
+                                     items=[{"old": "我认", "replacement": "*我认"}]))
+    check("工具 target=exempt 新增", "已新增 1 项防误伤" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="list", target="exempt"))
+    check("工具列出防误伤", "防误伤（共" in out and "*我认" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="delete", target="exempt",
+                                     items=[{"old": "我认", "replacement": "*我认"}]))
+    check("工具删除防误伤", "已删除 1 项防误伤" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="add", target="exempt",
+                                     items=[{"old": "我认", "replacement": "我*认"}]))
+    check("工具拒绝非法形状", "1 项无效" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="bogus", target="exempt"))
+    check("非法 action", "action 必须是" in out, out)
+    out = asyncio.run(pe._tool_manage(batch, action="list", target="bogus"))
+    check("非法 target", "target 必须是" in out, out)
+
+    pe._tool_exempts.setdefault("我认", []).append(([], [], "我认/我认"))
+    pe._rebuild_exempts()
+    ev = SingleEvent("42", "/rep reset confirm")
+    asyncio.run(pe.handle_command(ev))
+    check("reset 同时清 tool_exemptions", not pe._tool_exempts, pe._tool_exempts)
+    check("reset 不动 exemptions", bool(pe._config_exempts), pe._config_exempts)
+
     ev = SingleEvent("42", "/rep help")
     asyncio.run(p.handle_command(ev))
     check("帮助保留彩蛋", "星月/星师傅" in ctx.message_processor.sent[-1])
@@ -308,6 +389,26 @@ def main():
     p2._rebuild_rules()
     check("重建后规则一致", p2.rules == p.rules, p2.rules)
 
+    print("[5.2] 注释与空行的版式保真")
+    d2 = tempfile.mkdtemp()
+    raw = ["# 第一组", "甲/乙", "", "# 第二组", "丙/丁"]
+    p = mk()
+    p._config_rules, p._config_comments = p._parse_rules_with_comments(list(raw))
+    p._rebuild_rules()
+    p._config_path = Path(d2) / "cfg.json"
+    p._add_item("戊", "己", to_config=True)
+    saved = json.loads(p._config_path.read_text(encoding="utf-8"))["replacements"]
+    check("注释位置保持", saved[:3] == ["# 第一组", "甲/乙", ""], saved)
+    check("第二组注释仍在其规则之前", saved[3:5] == ["# 第二组", "丙/丁"], saved)
+    check("新项追加在末尾", saved[-1] == "戊/己", saved)
+    check("空行未丢失", "" in saved, saved)
+
+    # 删掉规则后，它的注释不能丢
+    p._delete_item("甲", "乙", full=True)
+    p._save_lists()
+    saved2 = json.loads(p._config_path.read_text(encoding="utf-8"))["replacements"]
+    check("删规则后注释仍在", "# 第一组" in saved2, saved2)
+
     print("[5.5] 注释保留 / 必填校验")
     p = mk(None, tools_enabled=True, replacements=["# 这是注释", "甲/乙"])
     p._config_path = Path(tempfile.mkdtemp()) / "cfg.json"
@@ -340,6 +441,91 @@ def main():
     p = mk(ctx5, commands_enabled=True, forward_list=True, forward_threshold=0)
     asyncio.run(p._send_list(Batch("1"), "qq:gm:123", "标题\n条目"))
     check("retcode 非 0 回退文本", bool(ctx5.message_processor.sent))
+
+    print("[6.5] 平台无关：每个平台都必须发出消息，不能只看 QQ")
+    from types import SimpleNamespace as _SN
+
+    class _MP2:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message_chain(self, session, chain, **kw):
+            from core.chat.message_elements import Forward
+            kind = "Forward" if any(isinstance(e, Forward) for e in chain.message_list) else "Text"
+            self.sent.append(kind)
+
+    class _Cap:
+        def __init__(self, supports):
+            self.supports = supports
+
+        async def get_message_metadata(self):
+            return _SN(supported_elements=["text"] + (["forward"] if self.supports else []))
+
+    class _Client2:
+        def __init__(self, mp):
+            self.mp = mp
+
+        async def send_action(self, action, params, **kw):
+            self.mp.sent.append("QQ:" + action)
+            return {"status": "ok"}
+
+    class _Adapter2:
+        def __init__(self, supports, client):
+            self._cap = _Cap(supports)
+            self._client = client
+
+        def get_capability(self, cls):
+            return self._cap
+
+        def get_client(self):
+            return self._client
+
+    def _platform_send(platform, supports, with_client):
+        mp = _MP2()
+        adapter = _Adapter2(supports, _Client2(mp) if with_client else None)
+        ctx = _SN(message_processor=mp, tool_mgr=None, plugin_mgr=None,
+                  adapter_mgr=_SN(get_adapter=lambda n: adapter))
+        pl = owr.OutputRewriterPlugin(ctx, {"replacements": ["a/b"], "forward_list": True,
+                                            "forward_threshold": 0})
+        ev = _SN(session=_SN(sid=f"{platform}:gm:1", session_type="gm", session_id="1"),
+                 adapter=_SN(name=platform, platform=platform),
+                 bot=_SN(nickname="b"), self_id="9", event_id="e", messages=[])
+        asyncio.run(pl._send_list(ev, f"{platform}:gm:1", "标题\n条目1\n条目2"))
+        return mp.sent
+
+    cases = [
+        ("qq", True, True, "Forward"),
+        ("qq", False, True, "QQ:send_group_forward_msg"),
+        ("qq", False, False, "Text"),
+        ("telegram", False, False, "Text"),
+        ("discord", False, False, "Text"),
+        ("weixin_oc", False, False, "Text"),
+        ("bilibili", False, False, "Text"),
+        ("qq_official", False, False, "Text"),
+        ("telegram", True, False, "Forward"),
+    ]
+    for platform, supports, has_client, expect in cases:
+        got = _platform_send(platform, supports, has_client)
+        check(f"{platform}（forward={supports}, client={has_client}）发出消息",
+              bool(got), str(got))
+        check(f"{platform} 走预期路径", got and got[0] == expect, f"{got} != {expect}")
+
+    print("[6.6] 非 QQ 平台的命令也要正常回复")
+    for plat in ("telegram", "discord", "weixin_oc", "bilibili", "qq_official"):
+        mp = _MP2()
+        adapter = _Adapter2(False, None)          # 不支持 forward、也没有 OneBot client
+        ctx = _SN(message_processor=mp, tool_mgr=None, plugin_mgr=None,
+                  adapter_mgr=_SN(get_adapter=lambda n: adapter))
+        pl = owr.OutputRewriterPlugin(ctx, {
+            "replacements": ["a/b"], "commands_enabled": True,
+            "command_allowed_users": [], "forward_list": True, "forward_threshold": 0})
+        ev = SingleEvent("u1", "/rep list")
+        ev.session = _SN(sid=f"{plat}:gm:1", session_type="gm", session_id="1")
+        ev.adapter = _SN(name=plat, platform=plat)
+        asyncio.run(pl.handle_command(ev))
+        check(f"{plat} 命令有回复", bool(mp.sent), str(mp.sent))
+        check(f"{plat} 回复是文本（不是 Forward）",
+              bool(mp.sent) and mp.sent[0] == "Text", str(mp.sent))
 
     print("[7] 模型可见文案不含彩蛋")
     check("工具描述无星月", "星月" not in owr.TOOL_DESC)
