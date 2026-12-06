@@ -104,6 +104,11 @@ def main():
     check("=> 分隔", p.rules.get("a") == ["b"])
     check("→ 分隔", p.rules.get("c") == ["d"])
     check("转义斜杠", p.rules.get("x/y") == ["z"])
+    # 通配符字符的转义：原词/替换值两侧共用同一套
+    check("\\* 转义成字面星号", owr._split_rule(r"a\*/b") == ("a*", "b"))
+    check("\\_ 转义成字面下划线", owr._split_rule(r"a\_b/c") == ("a_b", "c"))
+    check("\\? 转义成字面问号", owr._split_rule(r"a\?/b") == ("a?", "b"))
+    check("未转义保持原样", owr._split_rule("a_b/c") == ("a_b", "c"))
     check("右侧为空=删除", p.rules.get("删掉") == [""])
     check("注释跳过", "# 注释" not in p.rules)
     p2 = mk({"replacements": ["a/1", "a/2"]})
@@ -112,6 +117,11 @@ def main():
     check("非列表配置不崩", p3.rules == {})
     p4 = mk({"replacements": ["没有分隔符"]})
     check("缺少分隔符被跳过", p4.rules == {})
+    # 分隔符取最先出现的那一个：替换值里含 → 或 => 不能再把整行劈错
+    check("替换值里的 → 不抢分隔符", owr._split_rule("星月/星→师傅") == ("星月", "星→师傅"))
+    check("替换值里的 => 不抢分隔符", owr._split_rule("a/b=>c") == ("a", "b=>c"))
+    check("箭头在斜杠前仍按箭头", owr._split_rule("a→b/c") == ("a", "b/c"))
+    check("转义斜杠不参与分隔", owr._split_rule("a\\/b/c") == ("a/b", "c"))
 
     print("[2] 替换机制")
     p = mk({"replacements": ["星月/星师傅", "星师傅/老师"]})
@@ -240,6 +250,27 @@ def main():
     check("re: 整句匹配", run(p, "<msg><text>The prompt could not be submitted. anything</text></msg>") == "<retry/>")
     check("re: 不匹配他句", run(p, "<msg><text>The prompt was fine.</text></msg>") != "<retry/>")
 
+    print("[5.2] 正则安全：灾难性回溯必须被拦住")
+    # 这些写法在放行时会让 25 字符卡住数秒，必须静态拒绝
+    evil = [r"(a+)+$", r"(a|a)*$", r"(a|aa)+$", r"(x|xy)*z", r"(\w+\s*)+$",
+            r"(?:a|aa)+$", r"((a)+)+", r"(a+)(a+)+$"]
+    for pat in evil:
+        p = mk({"filter_enabled": True, "filter_patterns": ["re:" + pat]})
+        check(f"危险正则被拒绝：{pat}", len(p._regexes) == 0, str(p._regexes))
+    # 正常写法不能被误拒
+    safe = [r"^abc$", r"a+b", r"(ab)+", r"(foo|bar)+", r"\d{3}-\d{4}",
+            r"The prompt could not be submitted\..*", r"^([a-z]|[a-z][0-9])+$"]
+    for pat in safe:
+        p = mk({"filter_enabled": True, "filter_patterns": ["re:" + pat]})
+        check(f"正常正则被保留：{pat}", len(p._regexes) == 1, str(p._regexes))
+    # 真实罐头文本（110~317 字符）必须仍能整句匹配
+    p = mk({"filter_enabled": True,
+            "filter_patterns": ["re:The prompt could not be submitted\..*"]})
+    long_text = "The prompt could not be submitted. " + "x" * 200
+    check("长文本仍能正则整句匹配",
+          run(p, f"<msg><text>{long_text}</text></msg>") == "<retry/>",
+          run(p, f"<msg><text>{long_text}</text></msg>")[:40])
+
     print("[5.5] 过滤与替换的先后")
     p = mk({"filter_enabled": True, "replacements": ["回答/答复"]})
     zh = owr.DEFAULT_FILTER_PATTERNS[1]
@@ -362,12 +393,33 @@ def main():
     check("跨两条 msg 拼接也能命中", run(p, two) == "<retry/>", run(p, two))
     check("裸文本（没有 <msg>）也能被过滤", run(p, en) == "<retry/>", run(p, en))
     check("裸文本正常聊天不误伤", run(p, "今天天气不错") == "今天天气不错")
+    # 拆成两条的罐头话术仍能识别；正常两条既不误删单块也不误删整条
+    _cut = en.index(" yet ") + 5
+    _two = (f"<msg><text>{en[:_cut]}</text></msg>"
+            f"<msg><text>{en[_cut:]}</text></msg>")
+    check("拆成两条的罐头仍命中", run(p, _two) == "<retry/>", run(p, _two))
+    _mix = f"<msg><text>你好</text></msg><msg><text>{en}</text></msg>"
+    check("正常+罐头只删罐头那条",
+          run(p, _mix) == "<msg><text>你好</text></msg>", run(p, _mix))
+    check("正常两条都不动",
+          run(p, "<msg><text>今天天气</text></msg><msg><text>真不错</text></msg>")
+          == "<msg><text>今天天气</text></msg><msg><text>真不错</text></msg>")
     check("root 标签 + 裸文本不误删", run(p, "<ignore>none</ignore>") == "<ignore>none</ignore>")
     p2 = mk({"enabled": True})
+    import dataclasses
     from core.provider import LLMResponse
-    resp = LLMResponse(text_response=f"<msg><text>{en}</text></msg>", status="error")
-    asyncio.run(p2.rewrite_response(None, resp))
-    check("status=error 不处理", resp.text_response.startswith("<msg>"))
+    # 3.0.x 的 LLMResponse 没有 status 字段（3.1.2+ 才有）。有就验「错误响应不处理」，
+    # 没有就退回验「正常响应会被处理」，两边都算有效断言，不做 SKIP。
+    if any(f.name == "status" for f in dataclasses.fields(LLMResponse)):
+        resp = LLMResponse(text_response=f"<msg><text>{en}</text></msg>", status="error")
+        asyncio.run(p2.rewrite_response(None, resp))
+        check("status=error 不处理", resp.text_response.startswith("<msg>"))
+    else:
+        p2b = mk({"replacements": ["星月/星师傅"]})
+        resp = LLMResponse(text_response="<msg><text>星月</text></msg>")
+        asyncio.run(p2b.rewrite_response(None, resp))
+        check("正常响应被改写（该版本无 status 字段）",
+              resp.text_response == "<msg><text>星师傅</text></msg>", resp.text_response)
     p3 = mk({"replacements": ["星月/星师傅"]})
     resp = LLMResponse(text_response="<msg><text>星月</text></msg>", reasoning_content="星月")
     asyncio.run(p3.rewrite_response(None, resp))
@@ -388,6 +440,56 @@ def main():
     dt = _time.perf_counter() - t0
     check("5 万个裸 < 不被正则拖死（<1s）", dt < 1.0, f"{dt:.3f}s")
     check("退化输入原样返回", out == pathological)
+
+    print("[12.6] 响应对象异常形态")
+    p = mk({"replacements": ["星月/星师傅"]})
+    for label, val in (("None", None), ("数字", 123), ("bytes", b"abc"), ("列表", ["x"])):
+        try:
+            import types as _t
+            r = _t.SimpleNamespace(text_response=val)
+            asyncio.run(p.rewrite_response(None, r))
+            check(f"text_response 是{label}时不崩", True)
+        except Exception as exc:                       # noqa: BLE001
+            check(f"text_response 是{label}时不崩", False, repr(exc)[:80])
+    try:
+        r = __import__("types").SimpleNamespace()      # 完全没有该属性
+        asyncio.run(p.rewrite_response(None, r))
+        check("缺 text_response 属性时不崩", True)
+    except Exception as exc:                           # noqa: BLE001
+        check("缺 text_response 属性时不崩", False, repr(exc)[:80])
+
+    print("[12.7] 属性值含 > 时不能漏改")
+    p = mk({"replacements": ["星月/星师傅"]})
+    # 旧扫描器在引号内的 > 处截断，导致同一 <text> 后续正文全部漏改
+    src = '<msg><text>前面<img path="a>b"/>星月在这里</text></msg>'
+    out = p._transform(src)
+    check("引号内的 > 不截断标签", "星师傅在这里" in out, out)
+    check("属性值本身不被改写", 'path="a>b"' in out, out)
+    check("结果仍可解析", parseable(out), out)
+    src2 = "<msg><text>星月</text><img path='a>b.png'/></msg>"
+    out2 = p._transform(src2)
+    check("单引号属性同样安全", "星师傅" in out2 and "a>b.png" in out2, out2)
+
+    print("[12.8] 不可见字符不应让空块留下、也不应让罐头漏判")
+    p = mk({"replacements": ["我认/"]})
+    check("只剩零宽字符的块被丢弃",
+          p._transform("<msg><text>我认\u200b</text></msg>") == "")
+    check("只剩 BOM 的块被丢弃",
+          p._transform("<msg><text>我认\ufeff</text></msg>") == "")
+    p = mk({"filter_enabled": True, "filter_patterns": [en]})
+    check("前后零宽的罐头仍命中",
+          p._transform(f"<msg><text>\u200b{en}\u200b</text></msg>") == "<retry/>")
+    check("中间夹零宽的罐头仍命中",
+          p._transform(f"<msg><text>{en.replace(' yet ', ' ye\u200bt ')}</text></msg>") == "<retry/>")
+    check("正常内容不被误删",
+          p._transform("<msg><text>\u200b你好</text></msg>") == "<msg><text>\u200b你好</text></msg>")
+
+    print("[12.9] 内部状态不一致时不崩")
+    p = mk({"replacements": ["甲/乙"]})
+    p.rules = {"戊": ["己"]}          # 人为制造 rules / pattern 不同步
+    p._exempt_pattern = None
+    check("_pick 不抛 KeyError", p._pick("甲", __import__("random").Random(0), 0) == "甲")
+    check("_replace_segment 不抛", p._replace_segment("甲", __import__("random").Random(0), 0) == "甲")
 
     print("[13] 幂等性")
     p = mk({"replacements": ["星月/星师傅"]})
