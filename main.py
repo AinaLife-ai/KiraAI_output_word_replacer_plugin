@@ -2273,6 +2273,62 @@ class OutputRewriterPlugin(BasePlugin):
             OutputRewriterPlugin._splice_own_layers(inner, depth + 1)
         return node
 
+    def _wrap_engine_factory(self, base):
+        """把一个引擎工厂包一层：引擎建好后立刻插桩（改写抢发段 + 同步台账）。"""
+        def make_engine(request=None):
+            if not self._acc_active or not self.enabled:
+                return base(request)
+            engine = base(request)
+            try:
+                self._instrument_engine(engine)
+            except Exception:
+                logger.exception("[输出改写器] acc 引擎协同异常（按原引擎放行）")
+            return engine
+
+        make_engine._owr_owner = self
+        make_engine._owr_original = base
+        return make_engine
+
+    def _patch_cached_proxies(self, inst) -> int:
+        """把 acc **已经建好并缓存**的流式代理也重定向到我们的工厂。
+
+        为什么必须做这一步：
+        ``LLMClientProxy(client, plugin._make_engine)`` 在**创建那一刻**就把工厂
+        方法存进了 ``_engine_factory``，之后我们再替换 ``inst._make_engine``，
+        对**已缓存的代理没有任何影响** ⇒ 抢发段完全绕过改写：
+          · 群里看到的仍是原文（示例：历史已是「行行」，群里还是「行行 我不接」）
+          · 台账里记的也是原文 ⇒ 与改写后的正文对不上 ⇒ acc 报
+            「台账 N 段，实际只剥掉 0 段」，那一段会被框架再发一次（重复消息）
+        代理缓存按 (provider, model) 长期复用，所以不修这一步，热更新之后
+        绝大多数请求都走老引擎。
+        """
+        cache = getattr(inst, "_proxy_cache", None)
+        if not isinstance(cache, dict) or not cache:
+            return 0
+        patched = 0
+        for proxy in list(cache.values()):
+            try:
+                cur = getattr(proxy, "_engine_factory", None)
+            except Exception:
+                continue
+            if cur is None or getattr(cur, "_owr_owner", None) is self:
+                continue
+            owner = getattr(cur, "_owr_owner", None)
+            base = getattr(cur, "_owr_original", cur) if owner is not None else cur
+            wrapped = self._wrap_engine_factory(base)
+            try:
+                object.__setattr__(proxy, "_engine_factory", wrapped)
+                patched += 1
+                continue
+            except Exception:
+                pass
+            try:
+                proxy._engine_factory = wrapped
+                patched += 1
+            except Exception:
+                logger.debug("[输出改写器] 重定向 acc 流式代理失败（忽略）", exc_info=True)
+        return patched
+
     def _try_attach_acc(self) -> None:
         if not (self.enabled and (self._rule_pattern or self.filter_enabled)):
             return
@@ -2288,32 +2344,24 @@ class OutputRewriterPlugin(BasePlugin):
         if getattr(current, "_owr_owner", None) is self:
             self._acc_instance = inst
             self._acc_original = getattr(current, "_owr_original", None)
+            # 已装过也要补一次：插件挂载前就缓存的代理不认新工厂。
+            self._patch_cached_proxies(inst)
             return
         # 别人的包装层里可能还压着上一代本插件：先剪掉，避免新旧规则叠加
         current = self._splice_own_layers(current)
         if current is not getattr(inst, "_make_engine", None):
             inst._make_engine = current
         if self._acc_instance is inst:
+            self._patch_cached_proxies(inst)
             return  # 已有别的包装层，不重复叠加
 
         original = getattr(current, "_owr_original", current)
-
-        def make_engine(request=None):
-            if not self._acc_active or not self.enabled:
-                return original(request)
-            engine = original(request)
-            try:
-                self._instrument_engine(engine)
-            except Exception:
-                logger.exception("[输出改写器] acc 引擎协同异常（按原引擎放行）")
-            return engine
-
-        make_engine._owr_owner = self
-        make_engine._owr_original = original
-        inst._make_engine = make_engine
+        inst._make_engine = self._wrap_engine_factory(original)
         self._acc_instance = inst
         self._acc_original = original
-        logger.info("[输出改写器] 已接入 acc 抢发协同（替换 + 台账同步）")
+        patched = self._patch_cached_proxies(inst)
+        logger.info("[输出改写器] 已接入 acc 抢发协同（替换 + 台账同步）%s",
+                    "；并重定向 %d 个已缓存的流式代理" % patched if patched else "")
 
     def _instrument_engine(self, engine) -> None:
         if getattr(engine, "_owr_instrumented", False):
@@ -2365,15 +2413,30 @@ class OutputRewriterPlugin(BasePlugin):
 
     def _detach_acc(self) -> None:
         inst, original = self._acc_instance, self._acc_original
-        if inst is not None and original is not None:
+        if inst is not None:
             try:
-                if getattr(inst._make_engine, "_owr_owner", None) is self:
-                    inst._make_engine = original
-                else:
+                current = getattr(inst, "_make_engine", None)
+                if getattr(current, "_owr_owner", None) is self:
+                    inst._make_engine = getattr(current, "_owr_original", original)
+                elif current is not None:
                     # 我们被别的插件包在里面：沿链条把本层剪掉
-                    self._splice_own_layers(inst._make_engine)
+                    self._splice_own_layers(current)
             except Exception:
                 logger.debug("[输出改写器] acc 协同卸载跳过", exc_info=True)
+            # 已缓存的代理也要还原，否则插件卸载后它们还指向我们的包装
+            cache = getattr(inst, "_proxy_cache", None)
+            if isinstance(cache, dict):
+                for proxy in list(cache.values()):
+                    try:
+                        cur = getattr(proxy, "_engine_factory", None)
+                        if getattr(cur, "_owr_owner", None) is self:
+                            restored = getattr(cur, "_owr_original", cur)
+                            try:
+                                object.__setattr__(proxy, "_engine_factory", restored)
+                            except Exception:
+                                proxy._engine_factory = restored
+                    except Exception:
+                        logger.debug("[输出改写器] 还原 acc 代理失败（忽略）", exc_info=True)
         self._acc_active = False
         self._acc_instance = self._acc_original = None
 
