@@ -19,7 +19,8 @@ for ver in "$@"; do
              "$PLUGIN"/tests/test_manage.py "$PLUGIN"/tests/test_lifecycle.py \
              "$PLUGIN"/tests/test_reload_sim.py "$PLUGIN"/tests/test_real_core.py \
              "$PLUGIN"/tests/fuzz_exempt.py "$PLUGIN"/tests/test_market_compat.py \
-             "$PLUGIN"/tests/test_e2e_send.py; do
+             "$PLUGIN"/tests/test_e2e_send.py \
+             "$PLUGIN"/tests/test_acc_integration.py; do
         name=$(basename "$f" .py)
         out=$(cd "$PLUGIN" && PYTHONPATH="$ROOT:." timeout 300 python3 "$f" 2>&1)
         rc=$?

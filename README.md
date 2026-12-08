@@ -1,4 +1,4 @@
-# KiraAI_output_word_replacer_plugin / 输出改写器 2.2.0
+# KiraAI_output_word_replacer_plugin / 输出改写器 2.2.1
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_output_word_replacer_plugin)
 
@@ -370,11 +370,12 @@ PYTHONPATH=/path/to/KiraAI:. python3 tests/test_reload_sim.py   # 真实重载�
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_real_core.py    # 真框架/真管理器/热更新（27 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_market_compat.py # 市场插件共存（25 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/test_e2e_send.py     # 端到端：改写→parse_xml→消息链（12 条）
+PYTHONPATH=/path/to/KiraAI:. python3 tests/test_acc_integration.py # 与提速器协同（16 条）
 PYTHONPATH=/path/to/KiraAI:. python3 tests/fuzz_exempt.py       # 4000 例随机模糊
 sh tests/run_matrix.sh kira340 kira342                         # 跨版本矩阵
 ```
 
-合计 **461 条断言 + 4000 例模糊**，在 3.0.0 → 3.4.2 及上游 dev 共 9 个真框架上全部通过。
+合计 **477 条断言 + 4000 例模糊**，在 3.0.0 → 3.4.2 及上游 dev 共 9 个真框架上全部通过。
 
 覆盖：规则解析、单遍语义、文本节点隔离、防误伤形状、按词匹配、删除清理、
 真实 `parse_xml` 消息链、WebUI 热更新、市场插件共存、整条/部分/全量、三种占位、
@@ -388,6 +389,20 @@ sh tests/run_matrix.sh kira340 kira342                         # 跨版本矩阵
 
 <details>
 <summary><b>更新日志（点击展开）</b></summary>
+
+### 2.2.1
+
+- **修 acc 抢发协同完全失效**（线上事故：历史里已经删掉，群里却还留着；acc 日志报
+  `解析前剥离：台账 1 段，实际只剥掉 0 段`）。
+  根因：acc 的 `LLMClientProxy(client, plugin._make_engine)` 在**创建那一刻**就把工厂方法
+  存进 `_engine_factory`，并按 `(provider, model)` 长期缓存；只替换实例上的
+  `_make_engine` 对**已缓存的代理无效** ⇒ 抢发引擎从未被插桩，抢发段绕过改写，
+  台账记的也是原文，与改写后的正文对不上。
+  现在挂载时（以及每次 `llm_request`）会把 `_proxy_cache` 里所有代理的工厂一并重定向，
+  卸载时逐一还原；重复挂载不叠加。已用**真实 acc 1.1.0 的 `LLMClientProxy`** 验证，
+  并新增 `tests/test_acc_integration.py`（16 条断言）锁定该场景。
+- 顺带修复：`_pick` 在 `rules` 与 `_rule_pattern` 不同步时不再抛 `KeyError` 打断整轮回复
+  （正常路径永远同步，这只是兜底）。
 
 ### 2.2.0
 
@@ -430,6 +445,23 @@ sh tests/run_matrix.sh kira340 kira342                         # 跨版本矩阵
 - **健壮性**：`_pick` 在 `rules` 与 `_rule_pattern` 不同步时不再抛 `KeyError` 打断整轮回复
   （正常路径永远同步，这只是兜底）。
 - **性能**：`_sub_guarded` 里重复调用 `match.span()` 已合并（同一命中最多取一次）。
+
+**修 acc 协同失效（线上事故）**
+
+现象：历史里已经是「行行」，群里却还是「行行 我不接」；acc 日志报
+`解析前剥离：台账 1 段，实际只剥掉 0 段 —— 残留的段会被框架再发一次`。
+
+根因：acc 的 `LLMClientProxy(client, plugin._make_engine)` 在**创建那一刻**就把
+工厂方法存进了 `_engine_factory`，并按 `(provider, model)` 长期缓存在 `_proxy_cache`。
+我们只替换了 `inst._make_engine`，**对已缓存的代理毫无影响** ⇒ 抢发引擎从未被插桩：
+  · 抢发段绕过改写，群里看到原文；
+  · 台账记的也是原文，与改写后的正文对不上 ⇒ 剥离 0 段 ⇒ 那一段被再发一次。
+
+修复：挂载时（以及每次 `llm_request`）把 `_proxy_cache` 里所有代理的
+`_engine_factory` 一并重定向到我们的包装；卸载时逐一还原。重复挂载不会叠加
+（旧包装会被剥到 `_owr_original` 再包一层）。
+已用**真实 acc 1.1.0 的 `LLMClientProxy`** 验证，并新增 `test_acc_integration.py`
+锁住「代理先缓存、插件后挂载」这个场景。
 
 **平台无关（不再绑死 QQ）**
 
